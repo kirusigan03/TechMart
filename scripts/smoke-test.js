@@ -438,12 +438,31 @@ async function runSmokeTests() {
 
     assert((await signAndSend('evt-stale', newerIso, 'IN_TRANSIT', -600)).status === 401, 'Stale timestamp must 401');
 
-    const badSigHook = await fetch(`${baseUrl}/api/webhooks/swiftdrop`, {
+    const malformedSigHook = await fetch(`${baseUrl}/api/webhooks/swiftdrop`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-SwiftDrop-Timestamp': String(Math.floor(Date.now() / 1000)),
         'X-SwiftDrop-Signature': 'sha256=0000',
+        'X-SwiftDrop-Event-Id': 'evt-badsig-fmt',
+        'X-SwiftDrop-Event-Type': 'parcel.status.updated',
+      },
+      body: JSON.stringify({
+        eventId: 'evt-badsig-fmt',
+        eventType: 'parcel.status.updated',
+        aggregateId: remoteId,
+        occurredAt: newerIso,
+        payload: { status: 'IN_TRANSIT' },
+      }),
+    });
+    assert(malformedSigHook.status === 400, 'Malformed signature must 400');
+
+    const badSigHook = await fetch(`${baseUrl}/api/webhooks/swiftdrop`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-SwiftDrop-Timestamp': String(Math.floor(Date.now() / 1000)),
+        'X-SwiftDrop-Signature': 'sha256=' + '0'.repeat(64),
         'X-SwiftDrop-Event-Id': 'evt-badsig',
         'X-SwiftDrop-Event-Type': 'parcel.status.updated',
       },
