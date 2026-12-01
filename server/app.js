@@ -1,12 +1,31 @@
 import express from 'express';
 import crypto from 'node:crypto';
-import dns from 'node:dns/promises';
-import net from 'node:net';
 import { query, withTransaction } from './db.js';
 import { decryptSecret, encryptSecret, sha256Hex, timingSafeEqual } from './crypto.js';
+import {
+  createSwiftDropClient,
+  extractOrderPayload,
+  extractOrdersArray,
+  formatGatewayError,
+  isBlockedHostname,
+  isPrivateOrLoopbackIp,
+  shouldAdvanceStatus,
+  validateGatewayUrl,
+} from './swiftdrop.js';
+
+export { validateGatewayUrl };
 
 const ENCRYPTED_KEYS = new Set(['ZENTRO_API_KEY', 'ZENTRO_WEBHOOK_SECRET']);
-const VALID_WEBHOOK_EVENTS = new Set(['parcel.created', 'parcel.status.updated']);
+const ENV_SETTING_ALIASES = {
+  ZENTRO_BASE_URL: ['SWIFTDROP_API_BASE_URL', 'ZENTRO_BASE_URL'],
+  ZENTRO_API_KEY: ['SWIFTDROP_API_KEY', 'ZENTRO_API_KEY'],
+  ZENTRO_WEBHOOK_SECRET: ['SWIFTDROP_WEBHOOK_SECRET', 'ZENTRO_WEBHOOK_SECRET'],
+};
+const VALID_WEBHOOK_EVENTS = new Set([
+  'parcel.created',
+  'parcel.status.updated',
+  'webhook.test',
+]);
 const VALID_PARCEL_CATEGORIES = new Set([
   'Electronics',
   'Accessories',
@@ -23,6 +42,14 @@ app.set('trust proxy', 1);
 const fail = (res, status, message, extra = {}) =>
   res.status(status).json({ message, ...extra });
 
+function getEnvSettingFallback(key) {
+  const aliases = ENV_SETTING_ALIASES[key] || [key];
+  for (const name of aliases) {
+    if (process.env[name]) return process.env[name];
+  }
+  return '';
+}
+
 async function getSetting(key, client = null) {
   const runner = client ? client.query.bind(client) : query;
   const { rows } = await runner(
@@ -33,8 +60,15 @@ async function getSetting(key, client = null) {
     const row = rows[0];
     return row.is_encrypted ? decryptSecret(row.value) : row.value;
   }
-  return process.env[key] || '';
+  return getEnvSettingFallback(key);
 }
+
+const swiftdrop = createSwiftDropClient({
+  getConfig: async () => ({
+    baseUrl: await getSetting('ZENTRO_BASE_URL'),
+    apiKey: await getSetting('ZENTRO_API_KEY'),
+  }),
+});
 
 async function setSetting(client, key, value) {
   const shouldEncrypt = ENCRYPTED_KEYS.has(key);
@@ -52,85 +86,6 @@ async function setSetting(client, key, value) {
 
 async function upsertSetting(key, value) {
   await withTransaction((client) => setSetting(client, key, value));
-}
-
-function isPrivateOrLoopbackIp(ip) {
-  if (!ip) return true;
-  const clean = ip.replace(/^::ffff:/, '').toLowerCase();
-  if (clean === '::1' || clean === '::' || clean === '0.0.0.0') return true;
-  if (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) {
-    return true;
-  }
-  const parts = clean.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return net.isIP(clean) ? true : false;
-  }
-  const [a, b] = parts;
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  return false;
-}
-
-function isBlockedHostname(hostname) {
-  const h = (hostname || '').toLowerCase().replace(/\.$/, '');
-  if (!h) return true;
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
-    return true;
-  }
-  if (net.isIP(h)) {
-    return isPrivateOrLoopbackIp(h);
-  }
-  return false;
-}
-
-export async function validateGatewayUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
-    throw new Error('Gateway URL is required');
-  }
-  let parsed;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    throw new Error('Invalid gateway URL format');
-  }
-
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw new Error('Gateway URL must not contain credentials, query params, or fragments');
-  }
-
-  const allowTestLocal =
-    process.env.ALLOW_TEST_LOCAL_GATEWAY === 'true' &&
-    process.env.NODE_ENV !== 'production' &&
-    !process.env.VERCEL;
-
-  if (allowTestLocal && parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1') {
-    return parsed.toString().replace(/\/$/, '');
-  }
-
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Gateway URL must use HTTPS');
-  }
-
-  if (isBlockedHostname(parsed.hostname)) {
-    throw new Error('Gateway URL cannot target localhost or private network addresses');
-  }
-
-  if (!net.isIP(parsed.hostname)) {
-    let addresses = [];
-    try {
-      addresses = await dns.lookup(parsed.hostname, { all: true });
-    } catch {
-      throw new Error(`Unable to resolve gateway hostname: ${parsed.hostname}`);
-    }
-    if (!addresses.length || addresses.some((a) => isPrivateOrLoopbackIp(a.address))) {
-      throw new Error('Gateway hostname resolves to a restricted private or loopback IP');
-    }
-  }
-
-  return parsed.toString().replace(/\/$/, '');
 }
 
 function resolveTrustedProductionOrigin() {
@@ -187,17 +142,46 @@ function isTrustedLiveWebhookRequest(req) {
   return true;
 }
 
+function toIso(val) {
+  if (!val) return null;
+  return val instanceof Date ? val.toISOString() : String(val);
+}
+
+function deriveOrderStatus(deliveryStatus, remoteId, existingOrderStatus) {
+  if (deliveryStatus === 'DELIVERED') return 'FULFILLED';
+  if (deliveryStatus === 'FAILED') return 'DELIVERY_FAILED';
+  if (remoteId) return 'CONFIRMED';
+  return existingOrderStatus || 'PLACED';
+}
+
+function derivePaymentStatus(deliveryStatus, existingPaymentStatus) {
+  if (deliveryStatus === 'DELIVERED') return 'PAID';
+  return existingPaymentStatus || 'COD_PENDING';
+}
+
 function publicOrder(row) {
+  const deliveryStatus = row.delivery_status ?? (row.remote_id ? row.status : null);
+  const deliveryBookingState =
+    row.delivery_booking_state || (row.remote_id ? 'BOOKED' : 'PENDING');
   return {
     ref: row.ref,
     tracking: row.tracking,
     status: row.status,
+    orderStatus: deriveOrderStatus(deliveryStatus, row.remote_id, row.order_status),
+    paymentStatus: derivePaymentStatus(deliveryStatus, row.payment_status),
+    deliveryProvider: row.delivery_provider || 'SwiftDrop',
+    deliveryBookingState,
+    deliveryStatus,
+    deliveryError: row.delivery_error || null,
     total: Number(row.total),
     fee: row.fee == null ? null : Number(row.fee),
+    currency: row.currency || 'LKR',
     days: row.days == null ? null : Number(row.days),
     notes: row.notes || '',
-    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
-    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
+    lastSyncedAt: toIso(row.last_synced_at),
+    lastWebhookAt: toIso(row.last_webhook_at),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
   };
 }
 
@@ -221,130 +205,138 @@ async function adminAuth(req, res, next) {
   }
 }
 
-function extractOrdersArray(payload) {
-  if (Array.isArray(payload)) {
-    return payload.every((item) => item && typeof item === 'object' && !Array.isArray(item))
-      ? payload
-      : null;
-  }
-  if (!payload || typeof payload !== 'object') return null;
-  for (const field of ['orders', 'data', 'items', 'results']) {
-    if (Array.isArray(payload[field])) {
-      return payload[field].every((item) => item && typeof item === 'object' && !Array.isArray(item))
-        ? payload[field]
-        : null;
-    }
-  }
-  return null;
-}
-
-function extractOrderPayload(payload) {
-  if (!payload || typeof payload !== 'object') return null;
-  const candidate = payload.data && typeof payload.data === 'object' ? payload.data : payload;
-  const trackingRef = candidate.trackingRef || candidate.tracking_ref;
-  if (!candidate.id || !trackingRef) return null;
-  return {
-    id: candidate.id,
-    trackingRef,
-    externalOrderRef: candidate.externalOrderRef || candidate.external_order_ref || null,
-    status: candidate.status || 'CREATED',
-    fee: candidate.fee ?? candidate.deliveryFee ?? null,
-    estimatedDays: candidate.estimatedDays ?? candidate.estimated_days ?? null,
-  };
-}
-
-function isJsonContentType(contentType) {
-  return /^application\/([a-z0-9.+-]+\+)?json\b/i.test((contentType || '').trim());
-}
-
-function formatGatewayError(status, data) {
-  if (data && typeof data === 'object') {
-    if (typeof data.detail === 'string' && data.detail.trim()) {
-      return data.title ? `${data.title} (${status}): ${data.detail}` : data.detail;
-    }
-    if (typeof data.message === 'string' && data.message.trim()) return data.message;
-    if (typeof data.error === 'string' && data.error.trim()) return data.error;
-    if (typeof data.title === 'string' && data.title.trim()) return `${data.title} (${status})`;
-  }
-  return `SwiftDrop Merchant API returned HTTP ${status}`;
-}
-
-async function callZentro(method, pathSuffix, body = undefined, overrides = null) {
-  const baseRaw = overrides?.baseUrl ?? (await getSetting('ZENTRO_BASE_URL'));
-  const apiKey = overrides?.key ?? (await getSetting('ZENTRO_API_KEY'));
-
-  if (!baseRaw || !apiKey) {
-    const err = new Error('Configure SwiftDrop gateway URL and API key in Merchant Settings first');
-    err.status = 400;
-    throw err;
+async function recordStatusHistory(
+  client,
+  { orderId, status, source, eventId = null, actorRole = null, failureReason = null, occurredAt }
+) {
+  if (eventId) {
+    await client.query(
+      `INSERT INTO delivery_status_history (
+         order_id, status, source, event_id, actor_role, failure_reason, occurred_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (order_id, event_id) DO NOTHING`,
+      [orderId, status, source, eventId, actorRole, failureReason, occurredAt]
+    );
+    return;
   }
 
-  const validatedBase = await validateGatewayUrl(baseRaw);
-  const url = `${validatedBase}${pathSuffix}`;
+  await client.query(
+    `INSERT INTO delivery_status_history (
+       order_id, status, source, event_id, actor_role, failure_reason, occurred_at
+     )
+     VALUES ($1, $2, $3, NULL, $4, $5, $6)`,
+    [orderId, status, source, actorRole, failureReason, occurredAt]
+  );
+}
 
-  let response;
-  try {
-    response = await fetch(url, {
-      method,
-      headers: {
-        'X-API-Key': apiKey,
-        Accept: 'application/json',
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(15000),
-      redirect: 'error',
+async function applyEventToOrder(client, orderRow, evt) {
+  const currentDeliveryStatus =
+    orderRow.delivery_status ?? (orderRow.remote_id ? orderRow.status : null);
+  const currentUpdated = orderRow.last_webhook_at || orderRow.updated_at;
+  const shouldUpdate = shouldAdvanceStatus(
+    currentDeliveryStatus,
+    evt.status,
+    currentUpdated,
+    evt.occurredAt
+  );
+
+  await recordStatusHistory(client, {
+    orderId: orderRow.id,
+    status: evt.status,
+    source: 'WEBHOOK',
+    eventId: evt.id,
+    actorRole: evt.actorRole || null,
+    failureReason: evt.failureReason || null,
+    occurredAt: evt.occurredAt,
+  });
+
+  if (shouldUpdate) {
+    const nextOrderStatus = deriveOrderStatus(
+      evt.status,
+      orderRow.remote_id || evt.remoteId,
+      orderRow.order_status
+    );
+    const nextPaymentStatus = derivePaymentStatus(evt.status, orderRow.payment_status);
+
+    const nextFailureError =
+      evt.status === 'FAILED' ? evt.failureReason || orderRow.delivery_error || null : null;
+
+    await client.query(
+      `UPDATE orders
+       SET status = $1,
+           delivery_status = $1,
+           delivery_booking_state = 'BOOKED',
+           delivery_error = $2,
+           remote_id = COALESCE(remote_id, $3),
+           tracking = COALESCE(tracking, $4),
+           order_status = $5,
+           payment_status = $6,
+           last_webhook_at = $7,
+           updated_at = $7
+       WHERE id = $8`,
+      [
+        evt.status,
+        nextFailureError,
+        evt.remoteId,
+        evt.trackingRef || null,
+        nextOrderStatus,
+        nextPaymentStatus,
+        evt.occurredAt,
+        orderRow.id,
+      ]
+    );
+
+    orderRow.status = evt.status;
+    orderRow.delivery_status = evt.status;
+    orderRow.delivery_booking_state = 'BOOKED';
+    orderRow.delivery_error = nextFailureError;
+    orderRow.remote_id = orderRow.remote_id || evt.remoteId;
+    orderRow.tracking = orderRow.tracking || evt.trackingRef || null;
+    orderRow.order_status = nextOrderStatus;
+    orderRow.payment_status = nextPaymentStatus;
+    orderRow.last_webhook_at = evt.occurredAt;
+    orderRow.updated_at = evt.occurredAt;
+  }
+}
+
+async function applyPendingWebhookEvents(client, orderRow) {
+  if (!orderRow.remote_id && !orderRow.tracking) return;
+  const { rows: pendingEvents } = await client.query(
+    `SELECT id, remote_id, tracking_ref, status, occurred_at, payload
+     FROM webhook_events
+     WHERE applied = FALSE
+       AND is_test = FALSE
+       AND (
+         remote_id = $1
+         OR ($2::text IS NOT NULL AND tracking_ref = $2)
+       )
+     ORDER BY occurred_at ASC, received_at ASC`,
+    [orderRow.remote_id, orderRow.tracking]
+  );
+
+  for (const row of pendingEvents) {
+    const payload = row.payload || {};
+    await applyEventToOrder(client, orderRow, {
+      id: row.id,
+      remoteId: row.remote_id,
+      trackingRef: row.tracking_ref || payload.payload?.trackingRef || null,
+      status: row.status,
+      occurredAt: toIso(row.occurred_at),
+      actorRole: payload.payload?.actorRole || null,
+      failureReason: payload.payload?.failureReason || null,
     });
-  } catch (err) {
-    const netErr = new Error(
-      err.name === 'TimeoutError'
-        ? 'SwiftDrop gateway request timed out after 15s'
-        : `Unable to reach SwiftDrop gateway: ${err.message}`
+    await client.query(
+      'UPDATE webhook_events SET applied = TRUE, order_ref = $1 WHERE id = $2',
+      [orderRow.ref, row.id]
     );
-    netErr.status = 502;
-    throw netErr;
   }
-
-  const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  const rawText = await response.text();
-  const trimmed = rawText.trim();
-
-  if (
-    !isJsonContentType(contentType) ||
-    trimmed.startsWith('<!doctype') ||
-    trimmed.startsWith('<html') ||
-    trimmed.startsWith('<')
-  ) {
-    const htmlErr = new Error(
-      `Expected JSON from SwiftDrop Merchant API (${url}), but received HTTP ${response.status} with ${contentType || 'unknown content-type'} (looks like a frontend HTML page or non-API endpoint)`
-    );
-    htmlErr.status = 502;
-    htmlErr.details = {
-      httpStatus: response.status,
-      contentType: contentType || null,
-      preview: trimmed.slice(0, 160),
-    };
-    throw htmlErr;
-  }
-
-  let data;
-  try {
-    data = trimmed ? JSON.parse(trimmed) : null;
-  } catch {
-    const parseErr = new Error(
-      `SwiftDrop gateway returned invalid JSON (HTTP ${response.status})`
-    );
-    parseErr.status = 502;
-    throw parseErr;
-  }
-
-  return { code: response.status, contentType, data };
 }
 
 // Raw-body webhook route MUST stay mounted before express.json()
 app.post(
   '/api/webhooks/swiftdrop',
-  express.raw({ type: 'application/json', limit: '128kb' }),
+  express.raw({ type: ['application/json', 'application/*+json'], limit: '128kb' }),
   async (req, res) => {
     try {
       const ts = req.get('X-SwiftDrop-Timestamp');
@@ -355,27 +347,35 @@ app.post(
 
       if (!secret || !Buffer.isBuffer(req.body) || !/^\d{1,12}$/.test(ts || '') || !id) {
         if (secret) {
-          await upsertSetting('ZENTRO_WEBHOOK_STATUS', 'failed').catch(() => { });
+          await upsertSetting('ZENTRO_WEBHOOK_STATUS', 'failed').catch(() => {});
           await upsertSetting(
             'ZENTRO_WEBHOOK_ERROR',
             'Invalid webhook headers or non-raw payload'
-          ).catch(() => { });
+          ).catch(() => {});
         }
         return fail(res, 400, 'Invalid webhook configuration or headers');
+      }
+
+      if (!/^sha256=[0-9a-f]{64}$/.test(sig || '')) {
+        await upsertSetting('ZENTRO_WEBHOOK_STATUS', 'failed').catch(() => {});
+        await upsertSetting('ZENTRO_WEBHOOK_ERROR', 'Malformed webhook signature header').catch(
+          () => {}
+        );
+        return fail(res, 400, 'Malformed webhook signature');
       }
 
       const expected =
         'sha256=' +
         crypto.createHmac('sha256', secret).update(`${ts}.`).update(req.body).digest('hex');
       const age = Date.now() / 1000 - Number(ts);
-      if (!timingSafeEqual(sig, expected) || age > 300 || age < -60) {
-        await upsertSetting('ZENTRO_WEBHOOK_STATUS', 'failed').catch(() => { });
+      if (!timingSafeEqual(sig, expected) || Math.abs(age) > 300) {
+        await upsertSetting('ZENTRO_WEBHOOK_STATUS', 'failed').catch(() => {});
         await upsertSetting(
           'ZENTRO_WEBHOOK_ERROR',
           !timingSafeEqual(sig, expected)
             ? 'Invalid webhook HMAC signature'
             : 'Expired or future webhook timestamp'
-        ).catch(() => { });
+        ).catch(() => {});
         return fail(res, 401, 'Invalid signature or timestamp');
       }
 
@@ -386,39 +386,85 @@ app.post(
         return fail(res, 400, 'Invalid JSON');
       }
 
+      const isTestEvent =
+        event.eventType === 'webhook.test' || event.payload?.test === true;
       const status =
-        event.payload?.status || (event.eventType === 'parcel.created' ? 'CREATED' : null);
-      const occurredMs = Date.parse(event.occurredAt);
+        event.payload?.status ||
+        (event.eventType === 'parcel.created'
+          ? 'CREATED'
+          : isTestEvent
+          ? 'TEST'
+          : null);
+      const occurredMs = Date.parse(event.payload?.occurredAt || event.occurredAt);
       if (
         event.eventId !== id ||
         event.eventType !== headerType ||
         !VALID_WEBHOOK_EVENTS.has(event.eventType) ||
-        !event.aggregateId ||
-        !status ||
+        (!isTestEvent && (!event.aggregateId || !status)) ||
         !Number.isFinite(occurredMs)
       ) {
         return fail(res, 400, 'Invalid event');
       }
 
       const occurredIso = new Date(occurredMs).toISOString();
+      const trackingRef = event.payload?.trackingRef || null;
+      const aggregateId = event.aggregateId || 'test-event';
       const liveVerified = isTrustedLiveWebhookRequest(req);
+
+      let duplicate = false;
+      let matchedOrderRef = null;
 
       await withTransaction(async (client) => {
         const inserted = await client.query(
-          `INSERT INTO webhook_events (id, event_type, remote_id, status, occurred_at, payload)
-           VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+          `INSERT INTO webhook_events (
+             id, event_type, remote_id, tracking_ref, status, occurred_at, payload, applied, is_test
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
            ON CONFLICT (id) DO NOTHING
            RETURNING id`,
-          [id, event.eventType, event.aggregateId, status, occurredIso, JSON.stringify(event)]
+          [
+            id,
+            event.eventType,
+            aggregateId,
+            trackingRef,
+            status || 'TEST',
+            occurredIso,
+            JSON.stringify(event),
+            isTestEvent,
+            isTestEvent,
+          ]
         );
 
-        if (inserted.rows.length > 0) {
-          await client.query(
-            `UPDATE orders
-             SET status = $1, updated_at = $2
-             WHERE remote_id = $3 AND (updated_at IS NULL OR updated_at <= $2)`,
-            [status, occurredIso, event.aggregateId]
+        if (inserted.rows.length === 0) {
+          duplicate = true;
+        } else if (!isTestEvent) {
+          const { rows: orderRows } = await client.query(
+            `SELECT *
+             FROM orders
+             WHERE remote_id = $1
+                OR ($2::text IS NOT NULL AND tracking = $2)
+             LIMIT 1
+             FOR UPDATE`,
+            [aggregateId, trackingRef]
           );
+
+          if (orderRows.length > 0) {
+            const orderRow = orderRows[0];
+            matchedOrderRef = orderRow.ref;
+            await applyEventToOrder(client, orderRow, {
+              id,
+              remoteId: aggregateId,
+              trackingRef,
+              status,
+              occurredAt: occurredIso,
+              actorRole: event.payload?.actorRole || null,
+              failureReason: event.payload?.failureReason || null,
+            });
+            await client.query(
+              'UPDATE webhook_events SET applied = TRUE, order_ref = $1 WHERE id = $2',
+              [orderRow.ref, id]
+            );
+          }
         }
 
         await setSetting(client, 'ZENTRO_WEBHOOK_LAST_EVENT_AT', new Date().toISOString());
@@ -428,7 +474,13 @@ app.post(
         }
       });
 
-      return res.json({ received: true, liveVerified });
+      return res.json({
+        received: true,
+        duplicate,
+        test: isTestEvent,
+        matchedOrderRef,
+        liveVerified,
+      });
     } catch (err) {
       console.error('Webhook processing error:', err);
       return fail(res, 500, 'Storage failure');
@@ -634,7 +686,7 @@ app.post('/api/admin/settings', adminAuth, async (req, res, next) => {
 async function executeConnectionTest(overrides = null) {
   const persistStatus = !overrides;
   try {
-    const r = await callZentro('GET', '/api/v1/merchant/orders?limit=1', undefined, overrides);
+    const r = await swiftdrop.listOrders(1, overrides);
     if (r.code !== 200) {
       const msg = formatGatewayError(r.code, r.data);
       if (persistStatus) {
@@ -691,7 +743,7 @@ async function executeConnectionTest(overrides = null) {
         await setSetting(client, 'ZENTRO_CONNECTION_STATUS', 'failed');
         await setSetting(client, 'ZENTRO_LAST_VERIFIED_AT', '');
         await setSetting(client, 'ZENTRO_LAST_ERROR', err.message);
-      }).catch(() => { });
+      }).catch(() => {});
     }
     return {
       httpStatus: err.status || 502,
@@ -721,20 +773,55 @@ app.post('/api/admin/test', adminAuth, async (req, res) => {
 app.get('/api/admin/events', adminAuth, async (_req, res, next) => {
   try {
     const { rows } = await query(
-      'SELECT id, event_type, remote_id, status, occurred_at, received_at FROM webhook_events ORDER BY occurred_at DESC LIMIT 100'
+      `SELECT id, event_type, remote_id, tracking_ref, order_ref, status, applied, is_test, occurred_at, received_at
+       FROM webhook_events
+       ORDER BY occurred_at DESC
+       LIMIT 100`
     );
     return res.json(
       rows.map((r) => ({
         id: r.id,
         eventType: r.event_type,
         remote_id: r.remote_id,
+        trackingRef: r.tracking_ref || null,
+        orderRef: r.order_ref || null,
         status: r.status,
-        occurred:
-          r.occurred_at instanceof Date ? r.occurred_at.toISOString() : String(r.occurred_at),
-        received:
-          r.received_at instanceof Date ? r.received_at.toISOString() : String(r.received_at),
+        applied: Boolean(r.applied),
+        isTest: Boolean(r.is_test),
+        occurred: toIso(r.occurred_at),
+        received: toIso(r.received_at),
       }))
     );
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.get('/api/admin/stats', adminAuth, async (_req, res, next) => {
+  try {
+    const { rows } = await query(`
+      SELECT
+        COUNT(*)::int AS total_orders,
+        COUNT(*) FILTER (WHERE delivery_booking_state = 'BOOKED')::int AS booked_count,
+        COUNT(*) FILTER (WHERE delivery_booking_state = 'PENDING')::int AS pending_booking_count,
+        COUNT(*) FILTER (WHERE delivery_booking_state = 'FAILED')::int AS failed_booking_count,
+        COUNT(*) FILTER (WHERE delivery_status IN ('CREATED', 'PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'))::int AS active_deliveries_count,
+        COUNT(*) FILTER (WHERE delivery_status = 'DELIVERED')::int AS delivered_count,
+        COUNT(*) FILTER (WHERE delivery_status = 'FAILED')::int AS failed_delivery_count,
+        COALESCE(SUM(total), 0)::bigint AS total_revenue
+      FROM orders
+    `);
+    const s = rows[0] || {};
+    return res.json({
+      totalOrders: Number(s.total_orders || 0),
+      bookedCount: Number(s.booked_count || 0),
+      pendingBookingCount: Number(s.pending_booking_count || 0),
+      failedBookingCount: Number(s.failed_booking_count || 0),
+      activeDeliveriesCount: Number(s.active_deliveries_count || 0),
+      deliveredCount: Number(s.delivered_count || 0),
+      failedDeliveryCount: Number(s.failed_delivery_count || 0),
+      totalRevenue: Number(s.total_revenue || 0),
+    });
   } catch (err) {
     return next(err);
   }
@@ -743,20 +830,330 @@ app.get('/api/admin/events', adminAuth, async (_req, res, next) => {
 app.get('/api/admin/orders', adminAuth, async (_req, res, next) => {
   try {
     const { rows } = await query(
-      'SELECT ref, remote_id, tracking, status, total, fee, days, created_at FROM orders ORDER BY id DESC LIMIT 100'
+      `SELECT
+         ref, remote_id, tracking, status, order_status, payment_status,
+         delivery_provider, delivery_booking_state, delivery_status, delivery_error,
+         total, fee, currency, days, last_synced_at, last_webhook_at, created_at, updated_at
+       FROM orders
+       ORDER BY id DESC
+       LIMIT 100`
     );
     return res.json(
       rows.map((r) => ({
-        ref: r.ref,
+        ...publicOrder(r),
         remote_id: r.remote_id,
-        tracking: r.tracking,
-        status: r.status,
-        total: Number(r.total),
-        fee: r.fee == null ? null : Number(r.fee),
-        days: r.days == null ? null : Number(r.days),
-        createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at,
       }))
     );
+  } catch (err) {
+    return next(err);
+  }
+});
+
+async function persistBookingFailure(ref, errorMessage) {
+  const safeError = String(errorMessage || 'Delivery booking failed').slice(0, 500);
+  const { rows } = await query(
+    `UPDATE orders
+     SET delivery_booking_state = 'FAILED',
+         delivery_error = $1,
+         last_synced_at = NOW()
+     WHERE ref = $2 AND remote_id IS NULL
+     RETURNING *`,
+    [safeError, ref]
+  );
+  return rows[0] || null;
+}
+
+async function bookOrderWithSwiftDrop(ref, bodyObj, isRetry = false) {
+  let d = null;
+  let responseCode = 200;
+
+  if (isRetry) {
+    try {
+      const lookup = await swiftdrop.listOrders(50);
+      if (lookup.code === 200) {
+        const list = extractOrdersArray(lookup.data) || [];
+        const match = list
+          .map(extractOrderPayload)
+          .find((o) => o && o.externalOrderRef === ref);
+        if (match) {
+          d = match;
+        }
+      }
+    } catch {
+      // Proceed to POST retry if lookup fails
+    }
+  }
+
+  if (!d) {
+    const r = await swiftdrop.createOrder(bodyObj);
+    responseCode = r.code;
+    if (![200, 201].includes(r.code)) {
+      const msg = formatGatewayError(r.code, r.data, r.retryAfter);
+      const failedOrder = await persistBookingFailure(ref, msg);
+      return {
+        ok: false,
+        httpStatus: [401, 403].includes(r.code) ? 502 : r.code,
+        message: msg,
+        details: r.data,
+        order: failedOrder,
+      };
+    }
+
+    d = extractOrderPayload(r.data);
+    if (!d) {
+      const msg =
+        'Unexpected SwiftDrop order response (missing id or trackingRef); retry same order';
+      const failedOrder = await persistBookingFailure(ref, msg);
+      return {
+        ok: false,
+        httpStatus: 502,
+        message: msg,
+        order: failedOrder,
+      };
+    }
+  }
+
+  const updatedOrder = await withTransaction(async (client) => {
+    const { rows: lockedRows } = await client.query(
+      'SELECT * FROM orders WHERE ref = $1 FOR UPDATE',
+      [ref]
+    );
+    const current = lockedRows[0];
+    if (!current) {
+      throw Object.assign(new Error('Order not found'), { status: 404 });
+    }
+
+    const wasUnbooked = !current.remote_id;
+    const nextDeliveryStatus = current.delivery_status || d.status || 'CREATED';
+    const nextOrderStatus = deriveOrderStatus(
+      nextDeliveryStatus,
+      d.id,
+      current.order_status
+    );
+    const nextPaymentStatus = derivePaymentStatus(
+      nextDeliveryStatus,
+      current.payment_status
+    );
+
+    await client.query(
+      `UPDATE orders
+       SET remote_id = $1,
+           tracking = $2,
+           status = $3,
+           delivery_status = $3,
+           delivery_booking_state = 'BOOKED',
+           delivery_error = NULL,
+           order_status = $4,
+           payment_status = $5,
+           fee = $6,
+           currency = COALESCE($7, currency),
+           days = $8,
+           last_synced_at = NOW(),
+           updated_at = COALESCE(updated_at, NOW())
+       WHERE ref = $9`,
+      [
+        d.id,
+        d.trackingRef,
+        nextDeliveryStatus,
+        nextOrderStatus,
+        nextPaymentStatus,
+        d.fee,
+        d.currency || 'LKR',
+        d.estimatedDays,
+        ref,
+      ]
+    );
+
+    if (wasUnbooked) {
+      const { rows: itemRows } = await client.query(
+        'SELECT product_id, quantity FROM order_items WHERE order_id = $1',
+        [current.id]
+      );
+      for (const line of itemRows) {
+        await client.query(
+          'UPDATE products SET stock = GREATEST(0, stock - $1) WHERE id = $2',
+          [line.quantity, line.product_id]
+        );
+      }
+
+      await recordStatusHistory(client, {
+        orderId: current.id,
+        status: d.status || 'CREATED',
+        source: 'BOOKING',
+        occurredAt: d.createdAt || new Date().toISOString(),
+      });
+    }
+
+    const { rows: refreshedRows } = await client.query(
+      'SELECT * FROM orders WHERE ref = $1',
+      [ref]
+    );
+    const orderRow = refreshedRows[0];
+    await applyPendingWebhookEvents(client, orderRow);
+
+    const { rows: finalRows } = await client.query(
+      'SELECT * FROM orders WHERE ref = $1',
+      [ref]
+    );
+    return finalRows[0];
+  });
+
+  return { ok: true, httpStatus: responseCode, order: updatedOrder };
+}
+
+async function syncOrderWithSwiftDrop(orderRow) {
+  if (!orderRow.remote_id) {
+    const bodyObj = JSON.parse(orderRow.body);
+    return bookOrderWithSwiftDrop(orderRow.ref, bodyObj, true);
+  }
+
+  const r = await swiftdrop.getOrder(orderRow.remote_id);
+  if (r.code !== 200) {
+    const msg = formatGatewayError(r.code, r.data, r.retryAfter);
+    await query(
+      'UPDATE orders SET delivery_error = $1, last_synced_at = NOW() WHERE ref = $2',
+      [msg.slice(0, 500), orderRow.ref]
+    );
+    return {
+      ok: false,
+      httpStatus: r.code >= 400 && r.code <= 599 ? r.code : 502,
+      message: msg,
+      details: r.data,
+    };
+  }
+
+  const remote = extractOrderPayload(r.data);
+  if (!remote) {
+    return {
+      ok: false,
+      httpStatus: 502,
+      message: 'Unexpected SwiftDrop order detail payload',
+    };
+  }
+
+  const syncedOrder = await withTransaction(async (client) => {
+    const { rows: lockedRows } = await client.query(
+      'SELECT * FROM orders WHERE ref = $1 FOR UPDATE',
+      [orderRow.ref]
+    );
+    const current = lockedRows[0];
+    await applyPendingWebhookEvents(client, current);
+
+    const currentDeliveryStatus =
+      current.delivery_status ?? (current.remote_id ? current.status : null);
+    const advance = shouldAdvanceStatus(
+      currentDeliveryStatus,
+      remote.status,
+      current.last_webhook_at || current.updated_at,
+      null
+    );
+
+    const nextDeliveryStatus = advance ? remote.status : currentDeliveryStatus;
+    const nextOrderStatus = deriveOrderStatus(
+      nextDeliveryStatus,
+      current.remote_id,
+      current.order_status
+    );
+    const nextPaymentStatus = derivePaymentStatus(
+      nextDeliveryStatus,
+      current.payment_status
+    );
+
+    await client.query(
+      `UPDATE orders
+       SET status = $1,
+           delivery_status = $1,
+           order_status = $2,
+           payment_status = $3,
+           fee = COALESCE($4, fee),
+           currency = COALESCE($5, currency),
+           days = COALESCE($6, days),
+           delivery_error = NULL,
+           last_synced_at = NOW(),
+           updated_at = CASE WHEN $7 THEN NOW() ELSE updated_at END
+       WHERE ref = $8`,
+      [
+        nextDeliveryStatus,
+        nextOrderStatus,
+        nextPaymentStatus,
+        remote.fee,
+        remote.currency || 'LKR',
+        remote.estimatedDays,
+        advance,
+        orderRow.ref,
+      ]
+    );
+
+    if (advance) {
+      await recordStatusHistory(client, {
+        orderId: current.id,
+        status: nextDeliveryStatus,
+        source: 'API_SYNC',
+        occurredAt: new Date().toISOString(),
+      });
+    }
+
+    const { rows: finalRows } = await client.query(
+      'SELECT * FROM orders WHERE ref = $1',
+      [orderRow.ref]
+    );
+    return finalRows[0];
+  });
+
+  return { ok: true, httpStatus: 200, order: syncedOrder };
+}
+
+app.post('/api/admin/orders/:ref/retry-booking', adminAuth, async (req, res, next) => {
+  try {
+    const { rows } = await query('SELECT * FROM orders WHERE ref = $1', [req.params.ref]);
+    if (rows.length === 0) {
+      return fail(res, 404, 'Order not found');
+    }
+    const orderRow = rows[0];
+    if (orderRow.remote_id) {
+      return res.json(publicOrder(orderRow));
+    }
+    const bodyObj = JSON.parse(orderRow.body);
+    try {
+      const result = await bookOrderWithSwiftDrop(orderRow.ref, bodyObj, true);
+      if (!result.ok) {
+        return res.status(result.httpStatus).json({
+          message: result.message,
+          details: result.details,
+          order: result.order ? publicOrder(result.order) : null,
+        });
+      }
+      return res.status(result.httpStatus).json(publicOrder(result.order));
+    } catch (err) {
+      const failedOrder = await persistBookingFailure(orderRow.ref, err.message);
+      return fail(res, err.status || 502, err.message, {
+        details: err.details,
+        order: failedOrder ? publicOrder(failedOrder) : null,
+      });
+    }
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.post('/api/admin/orders/:ref/sync', adminAuth, async (req, res, next) => {
+  try {
+    const { rows } = await query('SELECT * FROM orders WHERE ref = $1', [req.params.ref]);
+    if (rows.length === 0) {
+      return fail(res, 404, 'Order not found');
+    }
+    try {
+      const result = await syncOrderWithSwiftDrop(rows[0]);
+      if (!result.ok) {
+        return res.status(result.httpStatus).json({
+          message: result.message,
+          details: result.details,
+        });
+      }
+      return res.status(result.httpStatus).json(publicOrder(result.order));
+    } catch (err) {
+      return fail(res, err.status || 502, err.message, { details: err.details });
+    }
   } catch (err) {
     return next(err);
   }
@@ -768,6 +1165,7 @@ app.post('/api/orders', async (req, res, next) => {
       req.body || {};
 
     const cleanNotes = typeof notes === 'string' ? notes.trim() : '';
+    const normalizedPhone = typeof phone === 'string' ? phone.replace(/[\s-]/g, '').trim() : '';
 
     if (
       !/^[a-zA-Z0-9-]{1,100}$/.test(ref || '') ||
@@ -775,7 +1173,7 @@ app.post('/api/orders', async (req, res, next) => {
       typeof name !== 'string' ||
       !name.trim() ||
       name.length > 100 ||
-      !/^(\+94|0)\d{9}$/.test(phone || '') ||
+      !/^(\+94|0)\d{9}$/.test(normalizedPhone) ||
       typeof address !== 'string' ||
       address.trim().length < 8 ||
       address.length > 255 ||
@@ -829,8 +1227,8 @@ app.post('/api/orders', async (req, res, next) => {
       });
     }
 
-    if (weight > 20) {
-      return fail(res, 400, 'Parcel exceeds 20 kg limit');
+    if (weight < 0.1 || weight > 20) {
+      return fail(res, 400, 'Parcel weight must be between 0.1 kg and 20 kg');
     }
 
     const weightKg = Number(weight.toFixed(2));
@@ -846,13 +1244,13 @@ app.post('/api/orders', async (req, res, next) => {
       externalOrderRef: ref,
       sender: {
         name: process.env.SENDER_NAME || 'TechMart',
-        phone: process.env.SENDER_PHONE,
-        address: process.env.SENDER_ADDRESS,
-        city: process.env.SENDER_CITY,
+        phone: process.env.SENDER_PHONE || '0771234567',
+        address: process.env.SENDER_ADDRESS || '123 Example Road, Colombo',
+        city: process.env.SENDER_CITY || 'Colombo',
       },
       recipient: {
         name: name.trim(),
-        phone: phone.trim(),
+        phone: normalizedPhone,
         address: address.trim(),
         city: city.trim(),
       },
@@ -892,9 +1290,10 @@ app.post('/api/orders', async (req, res, next) => {
         `INSERT INTO orders (
            ref, token, body,
            recipient_name, recipient_phone, recipient_address, recipient_city,
-           destination_type, is_express, notes, total, weight_kg, status
+           destination_type, is_express, notes, total, weight_kg,
+           status, order_status, payment_status, delivery_provider, delivery_booking_state
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'PENDING')
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'PENDING', 'PLACED', 'COD_PENDING', 'SwiftDrop', 'PENDING')
          RETURNING id`,
         [
           ref,
@@ -943,90 +1342,77 @@ app.post('/api/orders', async (req, res, next) => {
     }
 
     try {
-      let d = null;
-      let responseCode = 200;
-
-      // If retrying an ambiguous PENDING order, first check if Zentro already created it
-      if (existing.existingPending) {
-        try {
-          const lookup = await callZentro('GET', '/api/v1/merchant/orders?limit=50');
-          if (lookup.code === 200) {
-            const list = extractOrdersArray(lookup.data) || [];
-            const match = list
-              .map(extractOrderPayload)
-              .find((o) => o && o.externalOrderRef === ref);
-            if (match) {
-              d = match;
-            }
-          }
-        } catch {
-          // Proceed to POST retry if lookup fails
-        }
+      const result = await bookOrderWithSwiftDrop(
+        ref,
+        body,
+        Boolean(existing.existingPending)
+      );
+      if (!result.ok) {
+        return res.status(result.httpStatus).json({
+          message: result.message,
+          details: result.details,
+          order: result.order ? publicOrder(result.order) : null,
+          retryable: true,
+        });
       }
-
-      if (!d) {
-        const r = await callZentro('POST', '/api/v1/merchant/orders', body);
-        responseCode = r.code;
-        if (![200, 201].includes(r.code)) {
-          return res.status(r.code).json({
-            message: formatGatewayError(r.code, r.data),
-            details: r.data,
-          });
-        }
-
-        d = extractOrderPayload(r.data);
-        if (!d) {
-          return fail(
-            res,
-            502,
-            'Unexpected SwiftDrop order response (missing id or trackingRef); retry same order'
-          );
-        }
-      }
-
-      const updatedOrder = await withTransaction(async (client) => {
-        await client.query(
-          `UPDATE orders
-           SET remote_id = $1, tracking = $2, status = $3, fee = $4, days = $5
-           WHERE ref = $6`,
-          [d.id, d.trackingRef, d.status, d.fee, d.estimatedDays, ref]
-        );
-
-        for (const line of normalizedItems) {
-          await client.query(
-            'UPDATE products SET stock = GREATEST(0, stock - $1) WHERE id = $2',
-            [line.quantity, line.productId]
-          );
-        }
-
-        const earlyEvents = await client.query(
-          `SELECT status, occurred_at
-           FROM webhook_events
-           WHERE remote_id = $1
-           ORDER BY occurred_at DESC
-           LIMIT 1`,
-          [d.id]
-        );
-
-        if (earlyEvents.rows.length > 0) {
-          await client.query(
-            'UPDATE orders SET status = $1, updated_at = $2 WHERE ref = $3',
-            [earlyEvents.rows[0].status, earlyEvents.rows[0].occurred_at, ref]
-          );
-        }
-
-        const finalResult = await client.query('SELECT * FROM orders WHERE ref = $1', [ref]);
-        return finalResult.rows[0];
-      });
-
-      return res.status(responseCode).json(publicOrder(updatedOrder));
+      return res.status(result.httpStatus).json(publicOrder(result.order));
     } catch (err) {
-      return fail(res, err.status || 502, err.message, { details: err.details });
+      const failedOrder = await persistBookingFailure(ref, err.message).catch(() => null);
+      return fail(res, err.status || 502, err.message, {
+        details: err.details,
+        order: failedOrder ? publicOrder(failedOrder) : null,
+        retryable: true,
+      });
     }
   } catch (err) {
     return next(err);
   }
 });
+
+async function buildDetailedOrderResponse(orderRow) {
+  const [itemsRes, historyRes] = await Promise.all([
+    query(
+      `SELECT oi.product_id, oi.product_name, oi.unit_price, oi.unit_weight, oi.quantity, oi.line_total, p.image
+       FROM order_items oi
+       LEFT JOIN products p ON p.id = oi.product_id
+       WHERE oi.order_id = $1
+       ORDER BY oi.id ASC`,
+      [orderRow.id]
+    ),
+    query(
+      `SELECT status, source, actor_role, failure_reason, occurred_at
+       FROM delivery_status_history
+       WHERE order_id = $1
+       ORDER BY occurred_at ASC, id ASC`,
+      [orderRow.id]
+    ),
+  ]);
+
+  return {
+    ...publicOrder(orderRow),
+    recipientName: orderRow.recipient_name,
+    recipientCity: orderRow.recipient_city,
+    destinationType: orderRow.destination_type,
+    isExpress: Boolean(orderRow.is_express),
+    weightKg: Number(orderRow.weight_kg),
+    items: itemsRes.rows.map((item) => ({
+      id: item.product_id,
+      name: item.product_name,
+      price: Number(item.unit_price),
+      weight: Number(item.unit_weight),
+      qty: Number(item.quantity),
+      lineTotal: Number(item.line_total),
+      image: item.image || null,
+    })),
+    statusHistory: historyRes.rows.map((h) => ({
+      status: h.status,
+      source: h.source,
+      actorRole: h.actor_role || null,
+      failureReason: h.failure_reason || null,
+      occurredAt: toIso(h.occurred_at),
+    })),
+  };
+}
 
 app.get('/api/orders/:ref', async (req, res, next) => {
   try {
@@ -1034,32 +1420,91 @@ app.get('/api/orders/:ref', async (req, res, next) => {
     if (rows.length === 0 || !timingSafeEqual(rows[0].token, req.get('X-Order-Token'))) {
       return fail(res, 404, 'Order not found');
     }
+    let orderRow = rows[0];
+    if (orderRow.remote_id || orderRow.tracking) {
+      const pendingCheck = await query(
+        `SELECT 1 FROM webhook_events
+         WHERE applied = FALSE AND is_test = FALSE
+           AND (remote_id = $1 OR ($2::text IS NOT NULL AND tracking_ref = $2))
+         LIMIT 1`,
+        [orderRow.remote_id, orderRow.tracking]
+      );
+      if (pendingCheck.rows.length > 0) {
+        orderRow = await withTransaction(async (client) => {
+          const { rows: locked } = await client.query(
+            'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
+            [orderRow.id]
+          );
+          const current = locked[0];
+          await applyPendingWebhookEvents(client, current);
+          const { rows: updated } = await client.query('SELECT * FROM orders WHERE id = $1', [
+            orderRow.id,
+          ]);
+          return updated[0];
+        });
+      }
+    }
+    return res.json(await buildDetailedOrderResponse(orderRow));
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.post('/api/orders/:ref/retry-booking', async (req, res, next) => {
+  try {
+    const { rows } = await query('SELECT * FROM orders WHERE ref = $1', [req.params.ref]);
+    if (rows.length === 0 || !timingSafeEqual(rows[0].token, req.get('X-Order-Token'))) {
+      return fail(res, 404, 'Order not found');
+    }
     const orderRow = rows[0];
-    const itemsRes = await query(
-      `SELECT oi.product_id, oi.product_name, oi.unit_price, oi.unit_weight, oi.quantity, oi.line_total, p.image
-       FROM order_items oi
-       LEFT JOIN products p ON p.id = oi.product_id
-       WHERE oi.order_id = $1
-       ORDER BY oi.id ASC`,
-      [orderRow.id]
-    );
-    return res.json({
-      ...publicOrder(orderRow),
-      recipientName: orderRow.recipient_name,
-      recipientCity: orderRow.recipient_city,
-      destinationType: orderRow.destination_type,
-      isExpress: Boolean(orderRow.is_express),
-      weightKg: Number(orderRow.weight_kg),
-      items: itemsRes.rows.map((item) => ({
-        id: item.product_id,
-        name: item.product_name,
-        price: Number(item.unit_price),
-        weight: Number(item.unit_weight),
-        qty: Number(item.quantity),
-        lineTotal: Number(item.line_total),
-        image: item.image || null,
-      })),
-    });
+    if (orderRow.remote_id) {
+      return res.json(await buildDetailedOrderResponse(orderRow));
+    }
+    const bodyObj = JSON.parse(orderRow.body);
+    try {
+      const result = await bookOrderWithSwiftDrop(orderRow.ref, bodyObj, true);
+      if (!result.ok) {
+        return res.status(result.httpStatus).json({
+          message: result.message,
+          details: result.details,
+          order: result.order ? await buildDetailedOrderResponse(result.order) : null,
+        });
+      }
+      return res
+        .status(result.httpStatus)
+        .json(await buildDetailedOrderResponse(result.order));
+    } catch (err) {
+      const failedOrder = await persistBookingFailure(orderRow.ref, err.message).catch(() => null);
+      return fail(res, err.status || 502, err.message, {
+        details: err.details,
+        order: failedOrder ? await buildDetailedOrderResponse(failedOrder) : null,
+      });
+    }
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.post('/api/orders/:ref/sync', async (req, res, next) => {
+  try {
+    const { rows } = await query('SELECT * FROM orders WHERE ref = $1', [req.params.ref]);
+    if (rows.length === 0 || !timingSafeEqual(rows[0].token, req.get('X-Order-Token'))) {
+      return fail(res, 404, 'Order not found');
+    }
+    try {
+      const result = await syncOrderWithSwiftDrop(rows[0]);
+      if (!result.ok) {
+        return res.status(result.httpStatus).json({
+          message: result.message,
+          details: result.details,
+        });
+      }
+      return res
+        .status(result.httpStatus)
+        .json(await buildDetailedOrderResponse(result.order));
+    } catch (err) {
+      return fail(res, err.status || 502, err.message, { details: err.details });
+    }
   } catch (err) {
     return next(err);
   }

@@ -24,12 +24,27 @@ type OrderItem = {
   image: string | null;
 };
 
+type StatusHistoryItem = {
+  status: string;
+  source: 'BOOKING' | 'WEBHOOK' | 'API_SYNC';
+  actorRole: string | null;
+  failureReason: string | null;
+  occurredAt: string;
+};
+
 type Order = {
   ref: string;
   tracking: string | null;
   status: string;
+  orderStatus?: string;
+  paymentStatus?: string;
+  deliveryProvider?: string;
+  deliveryBookingState?: 'PENDING' | 'BOOKED' | 'FAILED';
+  deliveryStatus?: string | null;
+  deliveryError?: string | null;
   total: number;
   fee: number | null;
+  currency?: string;
   days: number | null;
   notes?: string;
   recipientName?: string;
@@ -37,9 +52,12 @@ type Order = {
   destinationType?: 'SAME_CITY' | 'OTHER_DISTRICT';
   isExpress?: boolean;
   weightKg?: number;
+  lastSyncedAt?: string | null;
+  lastWebhookAt?: string | null;
   createdAt?: string;
   updatedAt?: string | null;
   items?: OrderItem[];
+  statusHistory?: StatusHistoryItem[];
 };
 
 type Saved = { ref: string; token: string };
@@ -68,17 +86,27 @@ type WebhookEventRow = {
   id: string;
   eventType: string;
   remote_id: string;
+  trackingRef?: string | null;
+  orderRef?: string | null;
   status: string;
+  applied?: boolean;
+  isTest?: boolean;
   occurred: string;
 };
 
-type AdminOrderRow = {
-  ref: string;
+type AdminOrderRow = Order & {
   remote_id: string | null;
-  tracking: string | null;
-  status: string;
-  total: number;
-  fee: number | null;
+};
+
+type AdminStats = {
+  totalOrders: number;
+  bookedCount: number;
+  pendingBookingCount: number;
+  failedBookingCount: number;
+  activeDeliveriesCount: number;
+  deliveredCount: number;
+  failedDeliveryCount: number;
+  totalRevenue: number;
 };
 
 type DeliveryDraft = {
@@ -105,6 +133,24 @@ const money = (n: number) => 'Rs. ' + Math.round(n).toLocaleString('en-LK');
 const fmtDate = (iso: string | null | undefined) =>
   iso ? new Date(iso).toLocaleString('en-LK') : '—';
 
+const formatPaymentStatus = (status?: string) => {
+  if (status === 'PAID') return 'Paid (Cash on Delivery)';
+  if (status === 'FAILED') return 'Payment Failed';
+  return 'Cash on Delivery · Pending';
+};
+
+class ApiError extends Error {
+  order?: Order | null;
+  retryable?: boolean;
+  status: number;
+  constructor(message: string, status: number, order?: Order | null, retryable?: boolean) {
+    super(message);
+    this.status = status;
+    this.order = order;
+    this.retryable = retryable;
+  }
+}
+
 async function api<T>(
   url: string,
   method = 'GET',
@@ -125,7 +171,12 @@ async function api<T>(
   if (!r.ok) {
     const msg = typeof d.message === 'string' ? d.message : `Request failed (${r.status})`;
     const details = d.details ? ' — ' + JSON.stringify(d.details) : '';
-    throw new Error(msg + details);
+    throw new ApiError(
+      msg + details,
+      r.status,
+      (d.order as Order | null | undefined) ?? null,
+      Boolean(d.retryable)
+    );
   }
   return d as T;
 }
@@ -174,13 +225,20 @@ function App() {
     readStorage<Saved | null>('techmart-pending', null)
   );
 
-  const [auth, setAuth] = useState('');
+  const [auth, setAuth] = useState(() => {
+    try {
+      return sessionStorage.getItem('techmart-admin-token') || '';
+    } catch {
+      return '';
+    }
+  });
   const [settingsData, setSettingsData] = useState<AdminSettings | null>(null);
   const [base, setBase] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [secret, setSecret] = useState('');
   const [events, setEvents] = useState<WebhookEventRow[]>([]);
   const [adminOrders, setAdminOrders] = useState<AdminOrderRow[]>([]);
+  const [adminStats, setAdminStats] = useState<AdminStats | null>(null);
 
   useEffect(() => {
     try {
@@ -212,8 +270,17 @@ function App() {
   useEffect(() => {
     if (page !== 'orders') return;
     void refreshOrders();
-    const t = setInterval(() => void refreshOrders(), 5000);
-    return () => clearInterval(t);
+    const tick = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshOrders();
+      }
+    };
+    const t = setInterval(tick, 10000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [page, saved]);
 
   const categories = useMemo(() => {
@@ -341,6 +408,34 @@ function App() {
     setBase(d.baseUrl);
   };
 
+  const loadAdminDashboard = async (tokenValue: string) => {
+    const hdrs = { Authorization: 'Bearer ' + tokenValue };
+    const [d, evs, ords, stats] = await Promise.all([
+      api<AdminSettings>('/admin/settings', 'GET', undefined, hdrs),
+      api<WebhookEventRow[]>('/admin/events', 'GET', undefined, hdrs),
+      api<AdminOrderRow[]>('/admin/orders', 'GET', undefined, hdrs),
+      api<AdminStats>('/admin/stats', 'GET', undefined, hdrs),
+    ]);
+    setSettingsData(d);
+    setBase(d.baseUrl);
+    setEvents(evs);
+    setAdminOrders(ords);
+    setAdminStats(stats);
+  };
+
+  useEffect(() => {
+    if (page === 'admin' && auth && !settingsData) {
+      loadAdminDashboard(auth).catch(() => {
+        setAuth('');
+        try {
+          sessionStorage.removeItem('techmart-admin-token');
+        } catch {
+          // ignore
+        }
+      });
+    }
+  }, [page, auth]);
+
   const handleReviewContinue = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!e.currentTarget.reportValidity()) return;
@@ -366,11 +461,11 @@ function App() {
     submitLock.current = true;
     setBusy(true);
     setNotice(null);
+    const refToken = pending || {
+      ref: 'TM-' + crypto.randomUUID(),
+      token: crypto.randomUUID(),
+    };
     try {
-      const refToken = pending || {
-        ref: 'TM-' + crypto.randomUUID(),
-        token: crypto.randomUUID(),
-      };
       setPending(refToken);
       localStorage.setItem('techmart-pending', JSON.stringify(refToken));
 
@@ -390,14 +485,61 @@ function App() {
       setConfirmedOrder(order);
       setPage('confirmation');
       window.scrollTo({ top: 0, behavior: 'smooth' });
-      // Refresh catalog stock
       api<Product[]>('/products').then(setProducts).catch(() => {});
     } catch (e) {
-      setNotice({ kind: 'error', text: (e as Error).message });
+      const apiErr = e as ApiError;
+      if (apiErr.order && apiErr.retryable) {
+        const nextSaved = [...saved.filter((x) => x.ref !== refToken.ref), refToken];
+        setSaved(nextSaved);
+        localStorage.setItem('techmart-orders', JSON.stringify(nextSaved));
+        localStorage.removeItem('techmart-pending');
+        setPending(null);
+        setCart({});
+        setCheckoutStep('details');
+        setConfirmedOrder(apiErr.order);
+        setPage('confirmation');
+        setNotice({
+          kind: 'error',
+          text: `Order ${apiErr.order.ref} was saved in TechMart, but SwiftDrop delivery booking failed: ${apiErr.message}. You can retry booking safely.`,
+        });
+      } else {
+        setNotice({ kind: 'error', text: apiErr.message });
+      }
     } finally {
       submitLock.current = false;
       setBusy(false);
     }
+  };
+
+  const retryCustomerBooking = async (ref: string) => {
+    const entry = saved.find((s) => s.ref === ref);
+    if (!entry) return;
+    await run(async () => {
+      const updated = await api<Order>(
+        `/orders/${encodeURIComponent(ref)}/retry-booking`,
+        'POST',
+        undefined,
+        { 'X-Order-Token': entry.token }
+      );
+      setConfirmedOrder((prev) => (prev?.ref === ref ? updated : prev));
+      setOrders((prev) => prev.map((o) => (o.ref === ref ? updated : o)));
+      setNotice({ kind: 'success', text: `SwiftDrop parcel booked: ${updated.tracking}` });
+    });
+  };
+
+  const syncCustomerOrder = async (ref: string) => {
+    const entry = saved.find((s) => s.ref === ref);
+    if (!entry) return;
+    await run(async () => {
+      const updated = await api<Order>(
+        `/orders/${encodeURIComponent(ref)}/sync`,
+        'POST',
+        undefined,
+        { 'X-Order-Token': entry.token }
+      );
+      setOrders((prev) => prev.map((o) => (o.ref === ref ? updated : o)));
+      setNotice({ kind: 'info', text: `Synced latest status from SwiftDrop (${updated.deliveryStatus || updated.status}).` });
+    });
   };
 
   return (
@@ -583,6 +725,16 @@ function App() {
               )}
             </section>
           </>
+        )}
+
+        {page === 'product' && !selectedProduct && (
+          <section className="panel empty-state">
+            <h2>Product not found</h2>
+            <p className="muted">The selected item is no longer available.</p>
+            <button className="primary" onClick={() => go('shop')}>
+              Back to catalog
+            </button>
+          </section>
         )}
 
         {page === 'product' && selectedProduct && (
@@ -988,20 +1140,55 @@ function App() {
 
         {page === 'confirmation' && confirmedOrder && (
           <section className="panel confirmation-panel">
-            <span className="eyebrow">ORDER CONFIRMED</span>
-            <h2>Thank you! Your parcel is registered.</h2>
+            <span className="eyebrow">
+              {confirmedOrder.deliveryBookingState === 'BOOKED'
+                ? 'ORDER CONFIRMED'
+                : 'ORDER SAVED · DELIVERY PENDING'}
+            </span>
+            <h2>
+              {confirmedOrder.deliveryBookingState === 'BOOKED'
+                ? 'Thank you! Your parcel is registered.'
+                : 'Order saved. Delivery booking needs retry.'}
+            </h2>
             <p className="muted">
-              Order <strong>{confirmedOrder.ref}</strong> has been created in TechMart and
-              dispatched to SwiftDrop.
+              Order <strong>{confirmedOrder.ref}</strong> has been persisted in TechMart
+              {confirmedOrder.deliveryBookingState === 'BOOKED'
+                ? ' and registered with SwiftDrop.'
+                : ', but SwiftDrop parcel creation has not completed yet.'}
             </p>
+            {confirmedOrder.deliveryError && (
+              <p className="notice notice-error">{confirmedOrder.deliveryError}</p>
+            )}
             <div className="cart-summary">
               <div>
-                <span>SwiftDrop Tracking Ref</span>
-                <strong>{confirmedOrder.tracking || 'Pending'}</strong>
+                <span>Delivery Provider</span>
+                <strong>{confirmedOrder.deliveryProvider || 'SwiftDrop'}</strong>
               </div>
               <div>
-                <span>Parcel Status</span>
-                <span className="status">{confirmedOrder.status}</span>
+                <span>SwiftDrop Tracking Ref</span>
+                <strong>{confirmedOrder.tracking || 'Not assigned yet'}</strong>
+              </div>
+              <div>
+                <span>Booking State</span>
+                <span
+                  className={`badge ${
+                    confirmedOrder.deliveryBookingState === 'BOOKED'
+                      ? 'badge-ok'
+                      : confirmedOrder.deliveryBookingState === 'FAILED'
+                      ? 'badge-err'
+                      : 'badge-warn'
+                  }`}
+                >
+                  {confirmedOrder.deliveryBookingState || 'PENDING'}
+                </span>
+              </div>
+              <div>
+                <span>Delivery Status</span>
+                <span className="status">{confirmedOrder.deliveryStatus || confirmedOrder.status}</span>
+              </div>
+              <div>
+                <span>Payment Status</span>
+                <strong>{formatPaymentStatus(confirmedOrder.paymentStatus)}</strong>
               </div>
               <div>
                 <span>Products Subtotal</span>
@@ -1031,6 +1218,15 @@ function App() {
               </div>
             </div>
             <div className="checkout-actions">
+              {confirmedOrder.deliveryBookingState !== 'BOOKED' && (
+                <button
+                  className="primary"
+                  disabled={busy}
+                  onClick={() => void retryCustomerBooking(confirmedOrder.ref)}
+                >
+                  {busy ? 'Retrying SwiftDrop…' : 'Retry Delivery Booking'}
+                </button>
+              )}
               <button className="primary" onClick={() => go('orders')}>
                 Track Order
               </button>
@@ -1044,7 +1240,9 @@ function App() {
             <div className="panel-head">
               <div>
                 <h2>Track your orders</h2>
-                <p className="muted">Automatically refreshes every 5 seconds from Supabase.</p>
+                <p className="muted">
+                  Live SwiftDrop delivery updates · Auto-refreshes every 10 seconds while visible.
+                </p>
               </div>
               <button disabled={busy} onClick={() => void run(refreshOrders)}>
                 {busy ? 'Refreshing…' : 'Refresh'}
@@ -1059,25 +1257,58 @@ function App() {
               </div>
             ) : (
               orders.map((o) => {
+                const currentStatus = o.deliveryStatus || o.status;
                 const activeIdx = TIMELINE_STEPS.indexOf(
-                  o.status as (typeof TIMELINE_STEPS)[number]
+                  currentStatus as (typeof TIMELINE_STEPS)[number]
                 );
+                const isBookingFailed = o.deliveryBookingState === 'FAILED';
+                const isDeliveryFailed = currentStatus === 'FAILED';
                 return (
                   <article key={o.ref}>
                     <div className="order-card-head">
                       <div>
-                        <small>{o.ref}</small>
+                        <small>
+                          {o.ref} · Provider: <strong>{o.deliveryProvider || 'SwiftDrop'}</strong>
+                        </small>
                         <h3>{o.tracking || 'Awaiting SwiftDrop tracking reference'}</h3>
                       </div>
-                      <span className="status">{o.status}</span>
+                      <div className="order-badges">
+                        <span
+                          className={`badge ${
+                            o.deliveryBookingState === 'BOOKED'
+                              ? 'badge-ok'
+                              : isBookingFailed
+                              ? 'badge-err'
+                              : 'badge-warn'
+                          }`}
+                        >
+                          Booking: {o.deliveryBookingState || 'PENDING'}
+                        </span>
+                        <span className={`status ${isDeliveryFailed ? 'status-failed' : ''}`}>
+                          {currentStatus}
+                        </span>
+                      </div>
                     </div>
+
                     <p className="muted">
-                      Products: <strong>{money(o.total)}</strong> · Delivery fee:{' '}
+                      Order: <strong>{o.orderStatus || 'PLACED'}</strong> · Payment:{' '}
+                      <strong>{formatPaymentStatus(o.paymentStatus)}</strong> · Products:{' '}
+                      <strong>{money(o.total)}</strong> · Delivery fee:{' '}
                       <strong>{o.fee == null ? 'Pending' : money(o.fee)}</strong> · ETA:{' '}
                       <strong>{o.days ?? '—'} days</strong>
-                      {o.recipientName ? ` · Recipient: ${o.recipientName}` : ''}
-                      {o.recipientCity ? ` (${o.recipientCity})` : ''}
                     </p>
+                    <p className="muted">
+                      {o.recipientName ? `Recipient: ${o.recipientName}` : ''}
+                      {o.recipientCity ? ` (${o.recipientCity})` : ''}
+                      {' · '}Latest update: <strong>{fmtDate(o.updatedAt || o.lastSyncedAt || o.createdAt)}</strong>
+                    </p>
+
+                    {o.deliveryError && (
+                      <p className="notice notice-error">
+                        Delivery booking issue: {o.deliveryError}
+                      </p>
+                    )}
+
                     {o.items && o.items.length > 0 && (
                       <div className="order-items-mini">
                         {o.items.map((item) => (
@@ -1087,12 +1318,50 @@ function App() {
                         ))}
                       </div>
                     )}
+
                     <div className="steps">
                       {TIMELINE_STEPS.map((s, i) => (
                         <span key={s} className={i <= activeIdx ? 'done' : ''}>
                           {s.replaceAll('_', ' ')}
                         </span>
                       ))}
+                      {isDeliveryFailed && <span className="step-failed">FAILED</span>}
+                    </div>
+
+                    {o.statusHistory && o.statusHistory.length > 0 && (
+                      <div className="timeline-log">
+                        {o.statusHistory.map((h, idx) => (
+                          <div className="timeline-entry" key={`${h.status}-${h.occurredAt}-${idx}`}>
+                            <strong>{h.status.replaceAll('_', ' ')}</strong>
+                            <span>
+                              {fmtDate(h.occurredAt)} · {h.source}
+                              {h.actorRole ? ` (${h.actorRole})` : ''}
+                              {h.failureReason ? ` — ${h.failureReason}` : ''}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="order-actions">
+                      {o.deliveryBookingState !== 'BOOKED' ? (
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={busy}
+                          onClick={() => void retryCustomerBooking(o.ref)}
+                        >
+                          Retry Delivery Booking
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void syncCustomerOrder(o.ref)}
+                        >
+                          Sync with SwiftDrop
+                        </button>
+                      )}
                     </div>
                   </article>
                 );
@@ -1112,7 +1381,12 @@ function App() {
                   void run(async () => {
                     const d = await api<{ token: string }>('/admin/login', 'POST', { password });
                     setAuth(d.token);
-                    await loadSettings(d.token);
+                    try {
+                      sessionStorage.setItem('techmart-admin-token', d.token);
+                    } catch {
+                      // ignore
+                    }
+                    await loadAdminDashboard(d.token);
                   });
                 }}
               >
@@ -1177,6 +1451,37 @@ function App() {
                       {settingsData.lastWebhookError && (
                         <small className="err-text">{settingsData.lastWebhookError}</small>
                       )}
+                    </div>
+                  </div>
+                )}
+
+                {adminStats && (
+                  <div className="stats-grid">
+                    <div className="stat-box">
+                      <small>Total Orders</small>
+                      <strong>{adminStats.totalOrders}</strong>
+                    </div>
+                    <div className="stat-box">
+                      <small>SwiftDrop Booked</small>
+                      <strong>{adminStats.bookedCount}</strong>
+                    </div>
+                    <div className="stat-box">
+                      <small>Booking Failures</small>
+                      <strong className={adminStats.failedBookingCount > 0 ? 'err-text' : ''}>
+                        {adminStats.failedBookingCount + adminStats.pendingBookingCount}
+                      </strong>
+                    </div>
+                    <div className="stat-box">
+                      <small>In Progress</small>
+                      <strong>{adminStats.activeDeliveriesCount}</strong>
+                    </div>
+                    <div className="stat-box">
+                      <small>Delivered</small>
+                      <strong>{adminStats.deliveredCount}</strong>
+                    </div>
+                    <div className="stat-box">
+                      <small>Total Revenue</small>
+                      <strong>{money(adminStats.totalRevenue)}</strong>
                     </div>
                   </div>
                 )}
@@ -1266,13 +1571,7 @@ function App() {
                     disabled={busy}
                     onClick={() =>
                       void run(async () => {
-                        const [evs, ords] = await Promise.all([
-                          api<WebhookEventRow[]>('/admin/events', 'GET', undefined, authHeaders),
-                          api<AdminOrderRow[]>('/admin/orders', 'GET', undefined, authHeaders),
-                        ]);
-                        setEvents(evs);
-                        setAdminOrders(ords);
-                        await loadSettings(auth);
+                        await loadAdminDashboard(auth);
                       })
                     }
                   >
@@ -1282,7 +1581,13 @@ function App() {
                     onClick={() => {
                       void api('/admin/logout', 'POST', undefined, authHeaders).catch(() => {});
                       setAuth('');
+                      try {
+                        sessionStorage.removeItem('techmart-admin-token');
+                      } catch {
+                        // ignore
+                      }
                       setSettingsData(null);
+                      setAdminStats(null);
                       setApiKey('');
                       setSecret('');
                       setEvents([]);
@@ -1299,8 +1604,12 @@ function App() {
                 ) : (
                   events.map((e) => (
                     <div className="history" key={e.id}>
-                      <strong>{e.status}</strong> · {e.eventType} · {fmtDate(e.occurred)} ·{' '}
-                      <code>{e.remote_id}</code>
+                      <strong>{e.status}</strong> · {e.eventType}
+                      {e.isTest ? ' · TEST EVENT' : ''}
+                      {e.orderRef ? ` · Order ${e.orderRef}` : ''}
+                      {e.trackingRef ? ` · ${e.trackingRef}` : ''}
+                      {!e.applied && !e.isTest ? ' · Pending order match' : ''} ·{' '}
+                      {fmtDate(e.occurred)} · <code>{e.remote_id}</code>
                     </div>
                   ))
                 )}
@@ -1310,9 +1619,80 @@ function App() {
                   <p className="muted">No orders recorded yet.</p>
                 ) : (
                   adminOrders.map((o) => (
-                    <div className="history" key={o.ref}>
-                      <strong>{o.ref}</strong> · {o.tracking || 'Pending tracking'} ·{' '}
-                      <span className="status">{o.status}</span> · {money(o.total)}
+                    <div className="history admin-order-row" key={o.ref}>
+                      <div>
+                        <strong>{o.ref}</strong> · {o.tracking || 'No tracking ref'} ·{' '}
+                        <span
+                          className={`badge ${
+                            o.deliveryBookingState === 'BOOKED'
+                              ? 'badge-ok'
+                              : o.deliveryBookingState === 'FAILED'
+                              ? 'badge-err'
+                              : 'badge-warn'
+                          }`}
+                        >
+                          {o.deliveryBookingState || 'PENDING'}
+                        </span>{' '}
+                        <span className="status">{o.deliveryStatus || o.status}</span> ·{' '}
+                        {money(o.total)} · {formatPaymentStatus(o.paymentStatus)}
+                        <div>
+                          <small className="muted">
+                            Synced: {fmtDate(o.lastSyncedAt)} · Webhook:{' '}
+                            {fmtDate(o.lastWebhookAt)}
+                          </small>
+                          {o.deliveryError && (
+                            <small className="err-text"> · {o.deliveryError}</small>
+                          )}
+                        </div>
+                      </div>
+                      <div className="card-actions">
+                        {o.deliveryBookingState !== 'BOOKED' ? (
+                          <button
+                            type="button"
+                            className="primary"
+                            disabled={busy}
+                            onClick={() =>
+                              void run(async () => {
+                                await api(
+                                  `/admin/orders/${encodeURIComponent(o.ref)}/retry-booking`,
+                                  'POST',
+                                  undefined,
+                                  authHeaders
+                                );
+                                await loadAdminDashboard(auth);
+                                setNotice({
+                                  kind: 'success',
+                                  text: `Retried delivery booking for ${o.ref}.`,
+                                });
+                              })
+                            }
+                          >
+                            Retry Booking
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void run(async () => {
+                                await api(
+                                  `/admin/orders/${encodeURIComponent(o.ref)}/sync`,
+                                  'POST',
+                                  undefined,
+                                  authHeaders
+                                );
+                                await loadAdminDashboard(auth);
+                                setNotice({
+                                  kind: 'info',
+                                  text: `Synced ${o.ref} with SwiftDrop.`,
+                                });
+                              })
+                            }
+                          >
+                            Sync Status
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ))
                 )}
