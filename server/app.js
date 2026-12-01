@@ -222,10 +222,18 @@ async function adminAuth(req, res, next) {
 }
 
 function extractOrdersArray(payload) {
-  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload)) {
+    return payload.every((item) => item && typeof item === 'object' && !Array.isArray(item))
+      ? payload
+      : null;
+  }
   if (!payload || typeof payload !== 'object') return null;
   for (const field of ['orders', 'data', 'items', 'results']) {
-    if (Array.isArray(payload[field])) return payload[field];
+    if (Array.isArray(payload[field])) {
+      return payload[field].every((item) => item && typeof item === 'object' && !Array.isArray(item))
+        ? payload[field]
+        : null;
+    }
   }
   return null;
 }
@@ -233,8 +241,32 @@ function extractOrdersArray(payload) {
 function extractOrderPayload(payload) {
   if (!payload || typeof payload !== 'object') return null;
   const candidate = payload.data && typeof payload.data === 'object' ? payload.data : payload;
-  if (!candidate.id || !candidate.trackingRef) return null;
-  return candidate;
+  const trackingRef = candidate.trackingRef || candidate.tracking_ref;
+  if (!candidate.id || !trackingRef) return null;
+  return {
+    id: candidate.id,
+    trackingRef,
+    externalOrderRef: candidate.externalOrderRef || candidate.external_order_ref || null,
+    status: candidate.status || 'CREATED',
+    fee: candidate.fee ?? candidate.deliveryFee ?? null,
+    estimatedDays: candidate.estimatedDays ?? candidate.estimated_days ?? null,
+  };
+}
+
+function isJsonContentType(contentType) {
+  return /^application\/([a-z0-9.+-]+\+)?json\b/i.test((contentType || '').trim());
+}
+
+function formatGatewayError(status, data) {
+  if (data && typeof data === 'object') {
+    if (typeof data.detail === 'string' && data.detail.trim()) {
+      return data.title ? `${data.title} (${status}): ${data.detail}` : data.detail;
+    }
+    if (typeof data.message === 'string' && data.message.trim()) return data.message;
+    if (typeof data.error === 'string' && data.error.trim()) return data.error;
+    if (typeof data.title === 'string' && data.title.trim()) return `${data.title} (${status})`;
+  }
+  return `SwiftDrop Merchant API returned HTTP ${status}`;
 }
 
 async function callZentro(method, pathSuffix, body = undefined, overrides = null) {
@@ -278,7 +310,7 @@ async function callZentro(method, pathSuffix, body = undefined, overrides = null
   const trimmed = rawText.trim();
 
   if (
-    !contentType.includes('application/json') ||
+    !isJsonContentType(contentType) ||
     trimmed.startsWith('<!doctype') ||
     trimmed.startsWith('<html') ||
     trimmed.startsWith('<')
@@ -604,8 +636,7 @@ async function executeConnectionTest(overrides = null) {
   try {
     const r = await callZentro('GET', '/api/v1/merchant/orders?limit=1', undefined, overrides);
     if (r.code !== 200) {
-      const msg =
-        r.data?.message || r.data?.error || `SwiftDrop Merchant API returned HTTP ${r.code}`;
+      const msg = formatGatewayError(r.code, r.data);
       if (persistStatus) {
         await withTransaction(async (client) => {
           await setSetting(client, 'ZENTRO_CONNECTION_STATUS', 'failed');
@@ -614,7 +645,7 @@ async function executeConnectionTest(overrides = null) {
         });
       }
       return {
-        httpStatus: r.code >= 400 && r.code < 500 ? r.code : 502,
+        httpStatus: r.code >= 400 && r.code <= 599 ? r.code : 502,
         body: { verified: false, message: msg, details: r.data },
       };
     }
@@ -622,7 +653,7 @@ async function executeConnectionTest(overrides = null) {
     const ordersList = extractOrdersArray(r.data);
     if (!ordersList) {
       const msg =
-        'Unexpected JSON structure from gateway: expected an orders array at GET /api/v1/merchant/orders?limit=1';
+        'Unexpected JSON structure from gateway: expected a JSON orders array at GET /api/v1/merchant/orders?limit=1';
       if (persistStatus) {
         await withTransaction(async (client) => {
           await setSetting(client, 'ZENTRO_CONNECTION_STATUS', 'failed');
@@ -912,21 +943,45 @@ app.post('/api/orders', async (req, res, next) => {
     }
 
     try {
-      const r = await callZentro('POST', '/api/v1/merchant/orders', body);
-      if (![200, 201].includes(r.code)) {
-        return res.status(r.code).json({
-          message: `SwiftDrop rejected order (${r.code})`,
-          details: r.data,
-        });
+      let d = null;
+      let responseCode = 200;
+
+      // If retrying an ambiguous PENDING order, first check if Zentro already created it
+      if (existing.existingPending) {
+        try {
+          const lookup = await callZentro('GET', '/api/v1/merchant/orders?limit=50');
+          if (lookup.code === 200) {
+            const list = extractOrdersArray(lookup.data) || [];
+            const match = list
+              .map(extractOrderPayload)
+              .find((o) => o && o.externalOrderRef === ref);
+            if (match) {
+              d = match;
+            }
+          }
+        } catch {
+          // Proceed to POST retry if lookup fails
+        }
       }
 
-      const d = extractOrderPayload(r.data);
       if (!d) {
-        return fail(
-          res,
-          502,
-          'Unexpected SwiftDrop order response (missing id or trackingRef); retry same order'
-        );
+        const r = await callZentro('POST', '/api/v1/merchant/orders', body);
+        responseCode = r.code;
+        if (![200, 201].includes(r.code)) {
+          return res.status(r.code).json({
+            message: formatGatewayError(r.code, r.data),
+            details: r.data,
+          });
+        }
+
+        d = extractOrderPayload(r.data);
+        if (!d) {
+          return fail(
+            res,
+            502,
+            'Unexpected SwiftDrop order response (missing id or trackingRef); retry same order'
+          );
+        }
       }
 
       const updatedOrder = await withTransaction(async (client) => {
@@ -934,14 +989,7 @@ app.post('/api/orders', async (req, res, next) => {
           `UPDATE orders
            SET remote_id = $1, tracking = $2, status = $3, fee = $4, days = $5
            WHERE ref = $6`,
-          [
-            d.id,
-            d.trackingRef,
-            d.status || 'CREATED',
-            d.fee ?? null,
-            d.estimatedDays ?? null,
-            ref,
-          ]
+          [d.id, d.trackingRef, d.status, d.fee, d.estimatedDays, ref]
         );
 
         for (const line of normalizedItems) {
@@ -971,7 +1019,7 @@ app.post('/api/orders', async (req, res, next) => {
         return finalResult.rows[0];
       });
 
-      return res.status(r.code).json(publicOrder(updatedOrder));
+      return res.status(responseCode).json(publicOrder(updatedOrder));
     } catch (err) {
       return fail(res, err.status || 502, err.message, { details: err.details });
     }

@@ -11,6 +11,7 @@ function assert(cond, msg) {
 async function startMockZentroServer() {
   let mode = 'ok';
   const requests = [];
+  const createdOrders = [];
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -18,7 +19,7 @@ async function startMockZentroServer() {
     requests.push({ method: req.method, url: req.url, headers: req.headers, body: bodyText });
 
     if (mode === 'timeout') {
-      return; // hang intentionally to test timeout/abort handling or reset
+      return;
     }
     if (mode === 'html-200') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -30,14 +31,44 @@ async function startMockZentroServer() {
       res.end(JSON.stringify({ hello: 'not-orders' }));
       return;
     }
+    if (mode === 'problem-503') {
+      res.writeHead(503, { 'Content-Type': 'application/problem+json' });
+      res.end(
+        JSON.stringify({
+          type: 'about:blank',
+          title: 'Service Unavailable',
+          status: 503,
+          detail: 'Merchant authentication is temporarily unavailable.',
+          instance: '/api/v1/merchant/orders',
+        })
+      );
+      return;
+    }
     if (req.headers['x-api-key'] !== 'zn_live_mock_valid_key_123') {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ message: 'Unauthorized invalid API key' }));
+      res.writeHead(401, { 'Content-Type': 'application/problem+json' });
+      res.end(
+        JSON.stringify({
+          type: 'about:blank',
+          title: 'Unauthorized',
+          status: 401,
+          detail: 'Invalid merchant API key.',
+        })
+      );
       return;
     }
     if (req.method === 'GET' && req.url?.startsWith('/api/v1/merchant/orders')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ orders: [{ id: 'mock-1', trackingRef: 'SW-001' }] }));
+      if (mode === 'empty-array') {
+        res.end(JSON.stringify([]));
+        return;
+      }
+      res.end(
+        JSON.stringify(
+          createdOrders.length > 0
+            ? createdOrders
+            : [{ id: 'mock-1', trackingRef: 'SW-001', status: 'CREATED' }]
+        )
+      );
       return;
     }
     if (req.method === 'POST' && req.url === '/api/v1/merchant/orders') {
@@ -47,16 +78,17 @@ async function startMockZentroServer() {
         return;
       }
       const parsed = JSON.parse(bodyText);
+      const created = {
+        id: `zentro-${parsed.externalOrderRef}`,
+        externalOrderRef: parsed.externalOrderRef,
+        trackingRef: `SW-${parsed.externalOrderRef.slice(-6).toUpperCase()}`,
+        status: 'CREATED',
+        fee: parsed.isExpress ? 950 : 450,
+        estimatedDays: parsed.isExpress ? 1 : 3,
+      };
+      createdOrders.push(created);
       res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          id: `zentro-${parsed.externalOrderRef}`,
-          trackingRef: `SW-${parsed.externalOrderRef.slice(-6).toUpperCase()}`,
-          status: 'CREATED',
-          fee: parsed.isExpress ? 950 : 450,
-          estimatedDays: parsed.isExpress ? 1 : 3,
-        })
-      );
+      res.end(JSON.stringify(created));
       return;
     }
     res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -70,6 +102,7 @@ async function startMockZentroServer() {
     setMode: (m) => {
       mode = m;
     },
+    seedOrder: (o) => createdOrders.push(o),
     requests,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
@@ -84,8 +117,10 @@ async function runSmokeTests() {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   const testOrderRef = `TM-SMOKE-${crypto.randomUUID().slice(0, 8)}`;
+  const reconcileRef = `TM-RECON-${crypto.randomUUID().slice(0, 8)}`;
   const failedOrderRef = `TM-FAIL-${crypto.randomUUID().slice(0, 8)}`;
   const testOrderToken = crypto.randomUUID();
+  const reconcileToken = crypto.randomUUID();
   const failedOrderToken = crypto.randomUUID();
   const testEvent1 = `evt-smoke-1-${crypto.randomUUID().slice(0, 8)}`;
   const testEventOld = `evt-smoke-old-${crypto.randomUUID().slice(0, 8)}`;
@@ -161,7 +196,7 @@ async function runSmokeTests() {
     };
     console.log('✓ Admin login & unauthorized access guards verified');
 
-    // 6. Test HTML-200 rejection on live hosted Zentro URL (or mock HTML-200) without overwriting stored creds
+    // 6. Test HTML-200 rejection, bad JSON, HTTP 503 problem+json surfacing, invalid key & unreachable URL
     mockZentro.setMode('html-200');
     const htmlTest = await fetch(`${baseUrl}/api/admin/test`, {
       method: 'POST',
@@ -169,22 +204,22 @@ async function runSmokeTests() {
       body: JSON.stringify({ baseUrl: mockZentro.url, key: 'zn_live_mock_valid_key_123' }),
     });
     assert(htmlTest.status === 502, `HTML 200 must be rejected as 502, got ${htmlTest.status}`);
-    const htmlJson = await htmlTest.json();
-    assert(htmlJson.verified === false, 'HTML 200 must never set verified=true');
+    assert((await htmlTest.json()).verified === false, 'HTML 200 must never set verified=true');
 
-    // Also verify the actual hosted Zentro URL returns HTML and is rejected cleanly
-    const hostedCheck = await fetch(`${baseUrl}/api/admin/test`, {
+    mockZentro.setMode('problem-503');
+    const err503Test = await fetch(`${baseUrl}/api/admin/test`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({
-        baseUrl: 'https://zentro.jeyakumaranpiratheepan120.workers.dev',
-        key: 'zn_live_invalid_probe_000',
-      }),
+      body: JSON.stringify({ baseUrl: mockZentro.url, key: 'zn_live_mock_valid_key_123' }),
     });
-    assert(hostedCheck.status === 502, `Hosted Zentro SPA HTML must be rejected as 502, got ${hostedCheck.status}`);
-    console.log('✓ HTML-as-200 response rejection verified (mock & hosted Zentro URL)');
+    assert(err503Test.status === 503, `Expected 503 surfaced directly, got ${err503Test.status}`);
+    const err503Json = await err503Test.json();
+    assert(err503Json.verified === false, '503 must set verified=false');
+    assert(
+      err503Json.message.includes('Merchant authentication is temporarily unavailable.'),
+      `Expected RFC 7807 detail message, got: ${err503Json.message}`
+    );
 
-    // 7. Bad JSON structure & invalid key & unreachable URL
     mockZentro.setMode('bad-json');
     const badJsonTest = await fetch(`${baseUrl}/api/admin/test`, {
       method: 'POST',
@@ -208,9 +243,9 @@ async function runSmokeTests() {
       body: JSON.stringify({ baseUrl: 'https://nonexistent.invalid.example', key: 'zn_live_x' }),
     });
     assert(badUrlTest.status === 502, `Unreachable URL must return 502, got ${badUrlTest.status}`);
-    console.log('✓ Invalid API key, unexpected JSON, and unreachable URL rejection verified');
+    console.log('✓ HTML-as-200, HTTP 503 RFC 7807 detail, invalid key, bad JSON & unreachable URL verified');
 
-    // 8. Save mock gateway settings -> must reset verification status & NOT mark webhook verified
+    // 7. Save mock gateway settings & test empty array [] response (documented Zentro contract)
     const saveRes = await fetch(`${baseUrl}/api/admin/settings`, {
       method: 'POST',
       headers: authHeaders,
@@ -231,14 +266,20 @@ async function runSmokeTests() {
     );
     assert(dbCreds.rows.every((r) => r.is_encrypted && r.value.startsWith('enc:v1:')), 'Stored secrets must be encrypted');
 
-    // Now test stored valid key via GET /api/admin/test
+    // Empty array [] must succeed
+    mockZentro.setMode('empty-array');
+    const emptyArrayTest = await fetch(`${baseUrl}/api/admin/test`, { headers: authHeaders });
+    assert(emptyArrayTest.status === 200, `Empty JSON array [] must succeed, got ${emptyArrayTest.status}`);
+    const emptyJson = await emptyArrayTest.json();
+    assert(emptyJson.verified === true && emptyJson.sampleCount === 0, 'Empty array should verify with sampleCount=0');
+
+    mockZentro.setMode('ok');
     const validTest = await fetch(`${baseUrl}/api/admin/test`, { headers: authHeaders });
     assert(validTest.status === 200, `Valid mock Merchant API test failed: ${validTest.status}`);
-    const validTestJson = await validTest.json();
-    assert(validTestJson.verified === true, 'Valid Merchant API should set verified=true');
-    console.log('✓ Settings encryption, reset on change, and valid API verification passed');
+    assert((await validTest.json()).verified === true, 'Valid Merchant API should set verified=true');
+    console.log('✓ Settings encryption, empty JSON array [] support, and valid API verification passed');
 
-    // 9. Checkout validation, failure handling, real order creation & idempotency
+    // 8. Checkout validation, failure handling, real order creation, PENDING reconciliation & idempotency
     const badPhoneRes = await fetch(`${baseUrl}/api/orders`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -255,7 +296,6 @@ async function runSmokeTests() {
     });
     assert(badPhoneRes.status === 400, 'Invalid phone should return 400');
 
-    // Failed Zentro order creation must NOT return 200 or decrement stock
     mockZentro.setMode('fail-order');
     const failOrderRes = await fetch(`${baseUrl}/api/orders`, {
       method: 'POST',
@@ -310,6 +350,45 @@ async function runSmokeTests() {
     assert(retryRes.status === 200, `Duplicate retry should return 200, got ${retryRes.status}`);
     assert(mockZentro.requests.length === callsBeforeRetry, 'Retry must not re-call Zentro once completed');
 
+    // Ambiguous PENDING retry reconciled via GET /api/v1/merchant/orders?limit=50
+    mockZentro.setMode('fail-order');
+    const pendingPayload = {
+      ref: reconcileRef,
+      token: reconcileToken,
+      items: [{ id: 'anker-gan', qty: 1 }],
+      name: 'Ruwan Dias',
+      phone: '0775551234',
+      address: '12 Temple Road, Negombo',
+      city: 'Negombo',
+      destinationType: 'OTHER_DISTRICT',
+      isExpress: false,
+      notes: '',
+    };
+    const firstTry = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pendingPayload),
+    });
+    assert(firstTry.status === 502, 'Initial attempt should stay PENDING on 502');
+    // Simulate Zentro actually having created it and returning it in GET /api/v1/merchant/orders
+    mockZentro.setMode('ok');
+    mockZentro.seedOrder({
+      id: `zentro-${reconcileRef}`,
+      externalOrderRef: reconcileRef,
+      trackingRef: 'SW-RECON-1',
+      status: 'CREATED',
+      fee: 450,
+      estimatedDays: 3,
+    });
+    const reconciledRes = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pendingPayload),
+    });
+    assert(reconciledRes.status === 200, `Expected 200 reconciled order, got ${reconciledRes.status}`);
+    const reconciledJson = await reconciledRes.json();
+    assert(reconciledJson.tracking === 'SW-RECON-1', 'Expected reconciled trackingRef SW-RECON-1');
+
     // Conflict with same ref but altered cart
     const conflictRes = await fetch(`${baseUrl}/api/orders`, {
       method: 'POST',
@@ -318,18 +397,16 @@ async function runSmokeTests() {
     });
     assert(conflictRes.status === 409, `Conflicting ref should return 409, got ${conflictRes.status}`);
 
-    // Order token guard
     const unauthTrack = await fetch(`${baseUrl}/api/orders/${testOrderRef}`);
     assert(unauthTrack.status === 404, 'Missing order token must return 404');
     const authTrack = await fetch(`${baseUrl}/api/orders/${testOrderRef}`, {
       headers: { 'X-Order-Token': testOrderToken },
     });
     assert(authTrack.status === 200, 'Valid order token must return 200');
-    const trackedJson = await authTrack.json();
-    assert(trackedJson.items?.length === 2, 'Order items should be persisted and returned');
-    console.log('✓ Checkout, stock, idempotency, conflict guard, and order persistence passed');
+    assert((await authTrack.json()).items?.length === 2, 'Order items should be persisted and returned');
+    console.log('✓ Checkout, PENDING reconciliation, idempotency, conflict guard & order persistence passed');
 
-    // 10. Webhook verification, replay protection, duplicate & out-of-order protection
+    // 9. Webhook verification, replay protection, duplicate & out-of-order protection
     const remoteId = `zentro-${testOrderRef}`;
     const newerIso = new Date().toISOString();
     const olderIso = new Date(Date.now() - 120000).toISOString();
@@ -359,8 +436,7 @@ async function runSmokeTests() {
       });
     };
 
-    const staleHook = await signAndSend('evt-stale', newerIso, 'IN_TRANSIT', -600);
-    assert(staleHook.status === 401, 'Stale timestamp must be rejected with 401');
+    assert((await signAndSend('evt-stale', newerIso, 'IN_TRANSIT', -600)).status === 401, 'Stale timestamp must 401');
 
     const badSigHook = await fetch(`${baseUrl}/api/webhooks/swiftdrop`, {
       method: 'POST',
@@ -379,30 +455,21 @@ async function runSmokeTests() {
         payload: { status: 'IN_TRANSIT' },
       }),
     });
-    assert(badSigHook.status === 401, 'Invalid signature must be rejected with 401');
+    assert(badSigHook.status === 401, 'Invalid signature must 401');
 
     const validHook = await signAndSend(testEvent1, newerIso, 'OUT_FOR_DELIVERY');
-    assert(validHook.status === 200, 'Valid signed webhook must return 200');
-    const hookJson = await validHook.json();
-    assert(hookJson.liveVerified === false, 'Local simulated webhook must NOT mark production Verified');
+    assert(validHook.status === 200, 'Valid signed webhook must 200');
+    assert((await validHook.json()).liveVerified === false, 'Local simulated webhook must NOT mark production Verified');
 
-    // Duplicate delivery
-    const dupHook = await signAndSend(testEvent1, newerIso, 'DELIVERED');
-    assert(dupHook.status === 200, 'Duplicate event ID must return 200');
-
-    // Out-of-order older event must NOT overwrite OUT_FOR_DELIVERY with PICKED_UP
-    const olderHook = await signAndSend(testEventOld, olderIso, 'PICKED_UP');
-    assert(olderHook.status === 200, 'Out-of-order event should be accepted idempotently');
+    assert((await signAndSend(testEvent1, newerIso, 'DELIVERED')).status === 200, 'Duplicate event must 200');
+    assert((await signAndSend(testEventOld, olderIso, 'PICKED_UP')).status === 200, 'Older event must 200');
 
     const afterHookOrder = await (
       await fetch(`${baseUrl}/api/orders/${testOrderRef}`, {
         headers: { 'X-Order-Token': testOrderToken },
       })
     ).json();
-    assert(
-      afterHookOrder.status === 'OUT_FOR_DELIVERY',
-      `Expected OUT_FOR_DELIVERY (not overwritten by duplicate or older event), got ${afterHookOrder.status}`
-    );
+    assert(afterHookOrder.status === 'OUT_FOR_DELIVERY', `Expected OUT_FOR_DELIVERY, got ${afterHookOrder.status}`);
 
     const postHookSettings = await (
       await fetch(`${baseUrl}/api/admin/settings`, { headers: authHeaders })
@@ -410,14 +477,13 @@ async function runSmokeTests() {
     assert(postHookSettings.webhookStatus !== 'Verified', 'Local webhook must not mark webhookStatus Verified');
     console.log('✓ Webhook signature, replay, duplicate, out-of-order, and local verification guard passed');
 
-    // 11. Logout invalidates session
+    // 10. Logout invalidates session
     await fetch(`${baseUrl}/api/admin/logout`, { method: 'POST', headers: authHeaders });
-    const afterLogout = await fetch(`${baseUrl}/api/admin/settings`, { headers: authHeaders });
-    assert(afterLogout.status === 401, 'Token must be rejected after logout');
+    assert((await fetch(`${baseUrl}/api/admin/settings`, { headers: authHeaders })).status === 401, 'Token must 401 after logout');
     console.log('✓ Admin logout session invalidation passed');
   } finally {
     await query('DELETE FROM webhook_events WHERE id IN ($1, $2)', [testEvent1, testEventOld]).catch(() => {});
-    await query('DELETE FROM orders WHERE ref IN ($1, $2)', [testOrderRef, failedOrderRef]).catch(() => {});
+    await query('DELETE FROM orders WHERE ref IN ($1, $2, $3)', [testOrderRef, reconcileRef, failedOrderRef]).catch(() => {});
     if (typeof phoneStockBefore === 'number') {
       await query("UPDATE products SET stock = $1 WHERE id = 'phone'", [phoneStockBefore]).catch(() => {});
     }

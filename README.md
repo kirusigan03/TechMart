@@ -53,7 +53,7 @@ Run migrations anytime with `npm run db:migrate` (tracked in `schema_migrations`
    - `DATABASE_URL`: Supabase **Transaction Pooler** URI (port `6543`, e.g. `postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require`)
    - `SETTINGS_ENCRYPTION_KEY`: 32+ character random secret for AES-256-GCM encryption
    - `ADMIN_PASSWORD`: strong admin password for Merchant Settings
-   - `ZENTRO_BASE_URL`: `https://zentro.jeyakumaranpiratheepan120.workers.dev`
+   - `ZENTRO_BASE_URL`: `https://zentro-production.indiasouthcentral.cloudapp.azure.com`
    - `SENDER_NAME`, `SENDER_PHONE`, `SENDER_ADDRESS`, `SENDER_CITY`: merchant sender details
    - Optional: `PUBLIC_URL` (Vercel auto-detects `VERCEL_PROJECT_PRODUCTION_URL` / request host if omitted), `ZENTRO_API_KEY`, `ZENTRO_WEBHOOK_SECRET`
 4. Deploy to Vercel, then open **Merchant Settings** on your deployed domain, sign in with `ADMIN_PASSWORD`, save your `zn_live_` API key and `whsec_` webhook secret, and register `<your-vercel-domain>/api/webhooks/swiftdrop` in Zentro / SwiftDrop.

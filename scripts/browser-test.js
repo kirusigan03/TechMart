@@ -26,7 +26,7 @@ async function startMockZentro() {
     }
     if (req.method === 'GET' && req.url?.startsWith('/api/v1/merchant/orders')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ orders: [] }));
+      res.end(JSON.stringify([]));
       return;
     }
     if (req.method === 'POST' && req.url === '/api/v1/merchant/orders') {
