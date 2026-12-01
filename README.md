@@ -40,20 +40,28 @@ Full-stack electronics storefront powered by React, TypeScript, Express, and Sup
 ## Database Migrations
 
 SQL migration files live in `supabase/migrations/`:
-- `001_initial_schema.sql`: creates `products`, `orders`, `order_items`, `merchant_settings`, `admin_sessions`, and `webhook_events` with foreign keys, check constraints, unique constraints, and indexes.
+- `001_initial_schema.sql`: creates `products`, `orders`, `order_items`, `merchant_settings`, `admin_sessions`, and `webhook_events`.
 - `002_seed_products.sql`: seeds the initial electronics catalog.
+- `003_expand_catalog.sql`: expands the catalog to 24 products with stock, descriptions, and order notes.
+- `004_swiftdrop_production_integration.sql`: separates `order_status`, `payment_status`, `delivery_booking_state`, and `delivery_status`, adds `delivery_status_history`, and supports durable pending/test webhook events.
 
 Run migrations anytime with `npm run db:migrate` (tracked in `schema_migrations` inside transactions).
 
-## Vercel Deployment
+## Production Setup & Verification
 
-1. Import the GitHub repository (`kirusigan03/TechMart`) into Vercel.
-2. Vercel automatically uses `vercel.json` (`npm run build`, `outputDirectory: dist`, `/api/*` -> `api/index.js`).
-3. Configure these **Production Environment Variables** in Vercel Project Settings:
-   - `DATABASE_URL`: Supabase **Transaction Pooler** URI (port `6543`, e.g. `postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require`)
+1. **Vercel Environment Variables** (Server-only, never `VITE_*`):
+   - `DATABASE_URL`: Supabase Transaction Pooler URI (port `6543`, `?pgbouncer=true&sslmode=require`)
    - `SETTINGS_ENCRYPTION_KEY`: 32+ character random secret for AES-256-GCM encryption
    - `ADMIN_PASSWORD`: strong admin password for Merchant Settings
-   - `ZENTRO_BASE_URL`: `https://zentro-production.indiasouthcentral.cloudapp.azure.com`
+   - `SWIFTDROP_API_BASE_URL`: `https://zentro-production.indiasouthcentral.cloudapp.azure.com`
+   - `SWIFTDROP_API_KEY`: `zn_live_...` merchant API key
+   - `SWIFTDROP_WEBHOOK_SECRET`: `whsec_...` webhook signing secret
    - `SENDER_NAME`, `SENDER_PHONE`, `SENDER_ADDRESS`, `SENDER_CITY`: merchant sender details
-   - Optional: `PUBLIC_URL` (Vercel auto-detects `VERCEL_PROJECT_PRODUCTION_URL` / request host if omitted), `ZENTRO_API_KEY`, `ZENTRO_WEBHOOK_SECRET`
-4. Deploy to Vercel, then open **Merchant Settings** on your deployed domain, sign in with `ADMIN_PASSWORD`, save your `zn_live_` API key and `whsec_` webhook secret, and register `<your-vercel-domain>/api/webhooks/swiftdrop` in Zentro / SwiftDrop.
+   - Optional: `PUBLIC_URL` (auto-detected on Vercel)
+2. **Database Migrations**: Run `npm run db:migrate` against the target Supabase database before serving traffic.
+3. **SwiftDrop API Key**: Generate a merchant API key (`zn_live_...`) in the SwiftDrop Merchant Portal (`POST /api/v1/merchants/api-key`) and set `SWIFTDROP_API_KEY` in Vercel or save it in TechMart Merchant Settings.
+4. **Deploy Webhook Receiver**: Deploy TechMart to Vercel (`vercel.json` routes `/api/*` to `api/index.js` with `bodyParser: false` for raw HMAC verification) and verify `GET /api/health` returns `200`.
+5. **Register Webhook Endpoint**: In SwiftDrop Merchant Portal (`POST /api/v1/merchant/webhooks`), register `https://<your-domain>/api/webhooks/swiftdrop`.
+6. **Configure Signing Secret**: Copy the returned `whsec_...` signing secret into `SWIFTDROP_WEBHOOK_SECRET` (or save in TechMart Merchant Settings).
+7. **Send Test Event**: Trigger "Send Test Event" from SwiftDrop and confirm `200` in SwiftDrop deliveries and **Webhook history** in TechMart Merchant Settings without modifying any customer order.
+8. **Dummy-Order End-to-End Test**: Place a test order in TechMart, verify parcel creation in SwiftDrop, advance status as Dispatcher/Courier, and confirm TechMart's tracking UI updates via signed webhook (and via `Sync with SwiftDrop` fallback).

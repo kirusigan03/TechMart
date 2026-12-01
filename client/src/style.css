@@ -126,9 +126,18 @@ input,textarea,select{border:1px solid #e1daeb;border-radius:14px;padding:12px 1
 .steps{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}
 .steps span{font-size:11px;background:#eee;padding:7px 10px;border-radius:10px;font-weight:600}
 .steps .done{background:#e0f5e7;color:#246b40}
+.steps .step-failed,.status-failed{background:#fdecec;color:#992b2b}
+.order-badges{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.timeline-log{margin-top:12px;padding:12px 14px;background:#faf8fe;border:1px solid #ece5f9;border-radius:14px;display:grid;gap:6px}
+.timeline-entry{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:#564e66}
+.order-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
 
 .status-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:20px}
 .status-card{display:grid;gap:6px;background:#faf8fe;border:1px solid #ece5f9;border-radius:18px;padding:16px}
+.stats-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:20px}
+.stat-box{background:#faf8fe;border:1px solid #ece5f9;border-radius:16px;padding:14px;display:grid;gap:4px}
+.stat-box strong{font-size:20px;color:#241739}
+.admin-order-row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 .badge{display:inline-block;width:fit-content;padding:4px 12px;border-radius:16px;font-size:13px}
 .badge-ok{background:#e0f5e7;color:#1d5f38}
 .badge-warn{background:#fff4db;color:#8a5a00}
@@ -166,7 +175,7 @@ input,textarea,select{border:1px solid #e1daeb;border-radius:14px;padding:12px 1
   nav button{padding:7px 10px}
   .sectionhead{align-items:start;flex-direction:column}
   .sectionhead input{max-width:100%}
-  .detail-grid,.status-grid,.form-row{grid-template-columns:1fr}
+  .detail-grid,.status-grid,.stats-grid,.form-row{grid-template-columns:1fr}
   .panel{padding:22px}
 }
 

@@ -14,6 +14,7 @@
     "start": "node --env-file-if-exists=.env server/index.js",
     "db:migrate": "node --env-file-if-exists=.env scripts/migrate.js",
     "db:import-sqlite": "node --env-file-if-exists=.env scripts/import-sqlite.js",
+    "test": "node --test scripts/unit-test.js",
     "test:smoke": "node --env-file-if-exists=.env scripts/smoke-test.js",
     "test:browser": "node --env-file-if-exists=.env scripts/browser-test.js"
   },
