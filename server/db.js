@@ -1,10 +1,36 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import tls from 'node:tls';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 
 const { Pool } = pg;
 
-function buildPoolConfig(connectionString) {
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SUPABASE_CA_PATH = path.resolve(__dirname, 'certs/supabase-ca-2021.crt');
+
+function loadTrustedCaCertificates() {
+  const certs = [...tls.rootCertificates];
+  try {
+    certs.push(readFileSync(SUPABASE_CA_PATH, 'utf8'));
+  } catch {
+    // Allow fallback to system root CAs if cert file is absent
+  }
+  if (process.env.DATABASE_CA_CERT) {
+    certs.push(process.env.DATABASE_CA_CERT.replace(/\\n/g, '\n'));
+  }
+  return certs;
+}
+
+const TRUSTED_CAS = loadTrustedCaCertificates();
+
+export function buildPoolConfig(connectionString) {
   let cleanUrl = connectionString;
-  let ssl = { rejectUnauthorized: false };
+  let ssl = {
+    rejectUnauthorized: true,
+    ca: TRUSTED_CAS,
+    checkServerIdentity: tls.checkServerIdentity,
+  };
 
   try {
     const parsed = new URL(connectionString);
@@ -17,14 +43,14 @@ function buildPoolConfig(connectionString) {
       (isLocal && sslMode !== 'require' && sslMode !== 'verify-full')
     ) {
       ssl = false;
-    } else if (sslMode && sslMode !== 'verify-full') {
-      // Prevent pg-connection-string from overriding rejectUnauthorized: false
+    } else if (sslMode) {
+      // Strip sslmode from URL so pg-connection-string never weakens or overrides our strict CA/hostname SSL config
       parsed.searchParams.delete('sslmode');
       parsed.searchParams.delete('uselibpqcompat');
       cleanUrl = parsed.toString();
     }
   } catch {
-    // Fallback to default SSL pooler configuration
+    // Keep strict TLS verification defaults
   }
 
   return {

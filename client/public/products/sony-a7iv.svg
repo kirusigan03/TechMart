@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600">
+  <defs>
+    <linearGradient id="camBody" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#35313f"/>
+      <stop offset="100%" stop-color="#17141f"/>
+    </linearGradient>
+    <radialGradient id="lensGlass" cx="42%" cy="38%" r="55%">
+      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.7"/>
+      <stop offset="45%" stop-color="#22193d"/>
+      <stop offset="100%" stop-color="#0a0812"/>
+    </radialGradient>
+    <radialGradient id="shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1c1530" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#1c1530" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="600" height="600" fill="#ffffff"/>
+  <ellipse cx="300" cy="465" rx="180" ry="22" fill="url(#shadow)"/>
+  <!-- Viewfinder -->
+  <path d="M225 145 L355 145 L375 188 L205 188 Z" fill="#231f2d"/>
+  <rect x="260" y="135" width="60" height="12" rx="4" fill="#3b3648"/>
+  <!-- Top dials -->
+  <rect x="135" y="168" width="38" height="20" rx="4" fill="#4c465c"/>
+  <rect x="392" y="165" width="44" height="23" rx="4" fill="#4c465c"/>
+  <circle cx="445" cy="180" r="10" fill="#d97706"/>
+  <!-- Body -->
+  <rect x="115" y="185" width="370" height="260" rx="22" fill="url(#camBody)"/>
+  <rect x="115" y="210" width="95" height="225" rx="16" fill="#13101a"/>
+  <!-- Lens barrel -->
+  <circle cx="322" cy="318" r="118" fill="#1b1824" stroke="#534d63" stroke-width="5"/>
+  <circle cx="322" cy="318" r="102" fill="#2c2738" stroke="#c2591b" stroke-width="3"/>
+  <circle cx="322" cy="318" r="84" fill="#110e18"/>
+  <circle cx="322" cy="318" r="68" fill="url(#lensGlass)"/>
+  <circle cx="300" cy="296" r="18" fill="#ffffff" fill-opacity="0.22"/>
+  <circle cx="342" cy="338" r="8" fill="#a78bfa" fill-opacity="0.35"/>
+</svg>

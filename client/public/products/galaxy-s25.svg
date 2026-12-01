@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600">
+  <defs>
+    <linearGradient id="tiFrame" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#c4c0cc"/>
+      <stop offset="50%" stop-color="#8b8798"/>
+      <stop offset="100%" stop-color="#5d596b"/>
+    </linearGradient>
+    <linearGradient id="screenGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e1533"/>
+      <stop offset="45%" stop-color="#5a34b8"/>
+      <stop offset="100%" stop-color="#c7b2ff"/>
+    </linearGradient>
+    <radialGradient id="shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1d1433" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#1d1433" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="600" height="600" fill="#ffffff"/>
+  <ellipse cx="305" cy="515" rx="145" ry="20" fill="url(#shadow)"/>
+  <!-- Phone body -->
+  <rect x="175" y="75" width="215" height="430" rx="22" fill="url(#tiFrame)"/>
+  <rect x="181" y="81" width="203" height="418" rx="18" fill="#14111e"/>
+  <rect x="188" y="89" width="189" height="402" rx="13" fill="url(#screenGrad)"/>
+  <circle cx="282.5" cy="103" r="4.5" fill="#0d0a14"/>
+  <!-- Highlight curve -->
+  <path d="M188 260 Q282 180 377 320 L377 491 L188 491 Z" fill="#ffffff" fill-opacity="0.10"/>
+  <!-- Camera module silhouette on back peek / S Pen alongside -->
+  <rect x="422" y="155" width="16" height="330" rx="8" fill="#2c263b"/>
+  <rect x="425" y="160" width="5" height="290" rx="2.5" fill="#7041d9" fill-opacity="0.55"/>
+  <polygon points="424,485 436,485 430,505" fill="#b4afc2"/>
+  <rect x="424" y="145" width="12" height="14" rx="4" fill="#9a95a8"/>
+</svg>

@@ -14,7 +14,8 @@
     "start": "node --env-file-if-exists=.env server/index.js",
     "db:migrate": "node --env-file-if-exists=.env scripts/migrate.js",
     "db:import-sqlite": "node --env-file-if-exists=.env scripts/import-sqlite.js",
-    "test:smoke": "node --env-file-if-exists=.env scripts/smoke-test.js"
+    "test:smoke": "node --env-file-if-exists=.env scripts/smoke-test.js",
+    "test:browser": "node --env-file-if-exists=.env scripts/browser-test.js"
   },
   "dependencies": {
     "express": "^5.1.0",
@@ -26,6 +27,7 @@
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "playwright-core": "^1.65.1",
     "typescript": "^5.7.0",
     "vite": "^6.1.0"
   }

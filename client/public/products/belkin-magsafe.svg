@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600">
+  <defs>
+    <linearGradient id="steel" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#c6c2d4"/>
+      <stop offset="50%" stop-color="#f2f0f8"/>
+      <stop offset="100%" stop-color="#9e99ae"/>
+    </linearGradient>
+    <radialGradient id="shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1d1433" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#1d1433" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="600" height="600" fill="#ffffff"/>
+  <ellipse cx="300" cy="492" rx="165" ry="22" fill="url(#shadow)"/>
+  <!-- Weighted base -->
+  <ellipse cx="300" cy="465" rx="135" ry="26" fill="#211c2e"/>
+  <ellipse cx="300" cy="458" rx="135" ry="22" fill="#2e2840"/>
+  <!-- AirPods wireless pad recessed -->
+  <ellipse cx="300" cy="458" rx="52" ry="10" fill="#181423" stroke="#7041d9" stroke-width="1.5"/>
+  <!-- T-tree stainless steel stem -->
+  <rect x="288" y="205" width="24" height="252" rx="12" fill="url(#steel)"/>
+  <rect x="175" y="218" width="250" height="18" rx="9" fill="url(#steel)"/>
+  <!-- Left MagSafe phone puck -->
+  <circle cx="178" cy="227" r="68" fill="#1e1a2b" stroke="#dcd8e8" stroke-width="4"/>
+  <circle cx="178" cy="227" r="46" fill="none" stroke="#7041d9" stroke-width="3" stroke-opacity="0.8"/>
+  <!-- Right Apple Watch magnetic puck -->
+  <circle cx="426" cy="227" r="44" fill="#1e1a2b" stroke="#dcd8e8" stroke-width="4"/>
+  <circle cx="426" cy="227" r="24" fill="#2e2840"/>
+</svg>

@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600">
+  <defs>
+    <linearGradient id="disp" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#221740"/>
+      <stop offset="50%" stop-color="#6c3ce0"/>
+      <stop offset="100%" stop-color="#d8c8ff"/>
+    </linearGradient>
+    <linearGradient id="stand" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#b8b4c4"/>
+      <stop offset="50%" stop-color="#e4e1ec"/>
+      <stop offset="100%" stop-color="#9e99ad"/>
+    </linearGradient>
+    <radialGradient id="shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1d1433" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#1d1433" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="600" height="600" fill="#ffffff"/>
+  <ellipse cx="300" cy="492" rx="145" ry="18" fill="url(#shadow)"/>
+  <!-- Stand -->
+  <rect x="280" y="380" width="40" height="96" rx="4" fill="url(#stand)"/>
+  <ellipse cx="300" cy="476" rx="108" ry="14" fill="url(#stand)"/>
+  <!-- Monitor frame -->
+  <rect x="70" y="110" width="460" height="278" rx="14" fill="#181523"/>
+  <rect x="82" y="122" width="436" height="252" rx="8" fill="url(#disp)"/>
+  <path d="M82 285 Q240 205 518 265 L518 374 L82 374 Z" fill="#ffffff" fill-opacity="0.12"/>
+  <rect x="292" y="379" width="16" height="4" rx="2" fill="#9a95a8"/>
+</svg>

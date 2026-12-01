@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600">
+  <defs>
+    <linearGradient id="kbCase" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#312c3f"/>
+      <stop offset="100%" stop-color="#191623"/>
+    </linearGradient>
+    <radialGradient id="shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1d1433" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#1d1433" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="600" height="600" fill="#ffffff"/>
+  <ellipse cx="300" cy="435" rx="225" ry="24" fill="url(#shadow)"/>
+  <!-- 75% Mechanical Keyboard Case -->
+  <rect x="68" y="195" width="464" height="215" rx="18" fill="url(#kbCase)"/>
+  <rect x="82" y="209" width="436" height="187" rx="10" fill="#110e1a"/>
+  <!-- Rotary knob top-right -->
+  <circle cx="493" cy="231" r="14" fill="#c4bdd4" stroke="#7041d9" stroke-width="3"/>
+  <!-- Keycap rows -->
+  <g fill="#e8e5f0">
+    <!-- Row 1 Esc + F keys -->
+    <rect x="92" y="218" width="24" height="24" rx="5" fill="#7041d9"/>
+    <rect x="122" y="218" width="24" height="24" rx="5"/><rect x="150" y="218" width="24" height="24" rx="5"/>
+    <rect x="178" y="218" width="24" height="24" rx="5"/><rect x="206" y="218" width="24" height="24" rx="5"/>
+    <rect x="240" y="218" width="24" height="24" rx="5" fill="#a8a1ba"/><rect x="268" y="218" width="24" height="24" rx="5" fill="#a8a1ba"/>
+    <rect x="296" y="218" width="24" height="24" rx="5" fill="#a8a1ba"/><rect x="324" y="218" width="24" height="24" rx="5" fill="#a8a1ba"/>
+    <rect x="358" y="218" width="24" height="24" rx="5"/><rect x="386" y="218" width="24" height="24" rx="5"/>
+    <rect x="414" y="218" width="24" height="24" rx="5"/><rect x="442" y="218" width="24" height="24" rx="5"/>
+    <!-- Row 2 numbers -->
+    <rect x="92" y="250" width="24" height="24" rx="5" fill="#a8a1ba"/><rect x="120" y="250" width="24" height="24" rx="5"/>
+    <rect x="148" y="250" width="24" height="24" rx="5"/><rect x="176" y="250" width="24" height="24" rx="5"/>
+    <rect x="204" y="250" width="24" height="24" rx="5"/><rect x="232" y="250" width="24" height="24" rx="5"/>
+    <rect x="260" y="250" width="24" height="24" rx="5"/><rect x="288" y="250" width="24" height="24" rx="5"/>
+    <rect x="316" y="250" width="24" height="24" rx="5"/><rect x="344" y="250" width="24" height="24" rx="5"/>
+    <rect x="372" y="250" width="24" height="24" rx="5"/><rect x="400" y="250" width="24" height="24" rx="5"/>
+    <rect x="428" y="250" width="48" height="24" rx="5" fill="#a8a1ba"/><rect x="484" y="250" width="24" height="24" rx="5" fill="#a8a1ba"/>
+    <!-- Row 3 QWERTY -->
+    <rect x="92" y="280" width="36" height="24" rx="5" fill="#a8a1ba"/><rect x="132" y="280" width="24" height="24" rx="5"/>
+    <rect x="160" y="280" width="24" height="24" rx="5"/><rect x="188" y="280" width="24" height="24" rx="5"/>
+    <rect x="216" y="280" width="24" height="24" rx="5"/><rect x="244" y="280" width="24" height="24" rx="5"/>
+    <rect x="272" y="280" width="24" height="24" rx="5"/><rect x="300" y="280" width="24" height="24" rx="5"/>
+    <rect x="328" y="280" width="24" height="24" rx="5"/><rect x="356" y="280" width="24" height="24" rx="5"/>
+    <rect x="384" y="280" width="24" height="24" rx="5"/><rect x="412" y="280" width="24" height="24" rx="5"/>
+    <rect x="440" y="280" width="36" height="24" rx="5"/><rect x="484" y="280" width="24" height="24" rx="5" fill="#a8a1ba"/>
+    <!-- Row 4 Home -->
+    <rect x="92" y="310" width="44" height="24" rx="5" fill="#a8a1ba"/><rect x="140" y="310" width="24" height="24" rx="5"/>
+    <rect x="168" y="310" width="24" height="24" rx="5"/><rect x="196" y="310" width="24" height="24" rx="5"/>
+    <rect x="224" y="310" width="24" height="24" rx="5"/><rect x="252" y="310" width="24" height="24" rx="5"/>
+    <rect x="280" y="310" width="24" height="24" rx="5"/><rect x="308" y="310" width="24" height="24" rx="5"/>
+    <rect x="336" y="310" width="24" height="24" rx="5"/><rect x="364" y="310" width="24" height="24" rx="5"/>
+    <rect x="392" y="310" width="24" height="24" rx="5"/><rect x="420" y="310" width="56" height="24" rx="5" fill="#7041d9"/>
+    <rect x="484" y="310" width="24" height="24" rx="5" fill="#a8a1ba"/>
+    <!-- Row 5 Bottom -->
+    <rect x="92" y="340" width="32" height="24" rx="5" fill="#a8a1ba"/><rect x="128" y="340" width="32" height="24" rx="5" fill="#a8a1ba"/>
+    <rect x="164" y="340" width="32" height="24" rx="5" fill="#a8a1ba"/><rect x="200" y="340" width="150" height="24" rx="5"/>
+    <rect x="354" y="340" width="28" height="24" rx="5" fill="#a8a1ba"/><rect x="386" y="340" width="28" height="24" rx="5" fill="#a8a1ba"/>
+    <rect x="424" y="348" width="24" height="22" rx="5"/><rect x="452" y="348" width="24" height="22" rx="5"/><rect x="480" y="348" width="24" height="22" rx="5"/>
+    <rect x="452" y="324" width="24" height="22" rx="5" fill="#d2cde0" opacity="0"/>
+  </g>
+</svg>
