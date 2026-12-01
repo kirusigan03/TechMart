@@ -73,18 +73,24 @@ test('payload extractors & RFC 7807 error formatting', () => {
     externalOrderRef: 'TM-1',
     status: 'CREATED',
     fee: 650,
+    currency: 'LKR',
     estimatedDays: 2,
   });
   assert.equal(parsed?.id, 'uuid-1');
   assert.equal(parsed?.trackingRef, 'ZT-ABC1234567');
+  assert.equal(parsed?.currency, 'LKR');
 
   assert.equal(
     formatGatewayError(503, { title: 'Service Unavailable', detail: 'DB offline' }),
     'Service Unavailable (503): DB offline'
   );
+  assert.equal(
+    formatGatewayError(429, {}, '30'),
+    'SwiftDrop rate limit exceeded (429). Retry after 30s.'
+  );
 });
 
-test('SwiftDrop API client: X-API-Key auth, createOrder, getOrder(uuid), listOrders, 409/401/HTML rejection', async () => {
+test('SwiftDrop API client: X-API-Key auth, createOrder, getOrder(uuid), listOrders, 409/401/429/HTML rejection', async () => {
   process.env.ALLOW_TEST_LOCAL_GATEWAY = 'true';
   let mode = 'ok';
   const server = http.createServer(async (req, res) => {
@@ -106,6 +112,11 @@ test('SwiftDrop API client: X-API-Key auth, createOrder, getOrder(uuid), listOrd
         res.end(JSON.stringify({ title: 'Conflict', detail: 'Conflicting payload' }));
         return;
       }
+      if (mode === 'ratelimit') {
+        res.writeHead(429, { 'Content-Type': 'application/problem+json', 'Retry-After': '15' });
+        res.end(JSON.stringify({ title: 'Too Many Requests', detail: 'Slow down' }));
+        return;
+      }
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -114,6 +125,7 @@ test('SwiftDrop API client: X-API-Key auth, createOrder, getOrder(uuid), listOrd
           externalOrderRef: 'TM-UNIT-1',
           status: 'CREATED',
           fee: 500,
+          currency: 'LKR',
           estimatedDays: 2,
         })
       );
@@ -164,6 +176,11 @@ test('SwiftDrop API client: X-API-Key auth, createOrder, getOrder(uuid), listOrd
     mode = 'conflict';
     const conflictRes = await client.createOrder({ externalOrderRef: 'TM-UNIT-1' });
     assert.equal(conflictRes.code, 409);
+
+    mode = 'ratelimit';
+    const rateRes = await client.createOrder({ externalOrderRef: 'TM-UNIT-1' });
+    assert.equal(rateRes.code, 429);
+    assert.equal(rateRes.retryAfter, '15');
 
     mode = 'html';
     await assert.rejects(() => client.listOrders(1), /Expected JSON/);

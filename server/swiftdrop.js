@@ -144,6 +144,7 @@ export function extractOrderPayload(payload) {
     externalOrderRef: candidate.externalOrderRef || candidate.external_order_ref || null,
     status: candidate.status || 'CREATED',
     fee: candidate.fee ?? candidate.deliveryFee ?? null,
+    currency: candidate.currency || 'LKR',
     estimatedDays: candidate.estimatedDays ?? candidate.estimated_days ?? null,
     createdAt: candidate.createdAt || null,
   };
@@ -153,7 +154,10 @@ function isJsonContentType(contentType) {
   return /^application\/([a-z0-9.+-]+\+)?json\b/i.test((contentType || '').trim());
 }
 
-export function formatGatewayError(status, data) {
+export function formatGatewayError(status, data, retryAfter = null) {
+  if (status === 429 && retryAfter) {
+    return `SwiftDrop rate limit exceeded (429). Retry after ${retryAfter}s.`;
+  }
   if (data && typeof data === 'object') {
     if (typeof data.detail === 'string' && data.detail.trim()) {
       return data.title ? `${data.title} (${status}): ${data.detail}` : data.detail;
@@ -238,7 +242,12 @@ export function createSwiftDropClient({ getConfig }) {
       throw parseErr;
     }
 
-    return { code: response.status, contentType, data };
+    return {
+    code: response.status,
+    contentType,
+    retryAfter: response.headers.get('retry-after'),
+    data,
+  };
   }
 
   return {

@@ -44,6 +44,7 @@ type Order = {
   deliveryError?: string | null;
   total: number;
   fee: number | null;
+  currency?: string;
   days: number | null;
   notes?: string;
   recipientName?: string;

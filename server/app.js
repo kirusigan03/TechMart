@@ -175,6 +175,7 @@ function publicOrder(row) {
     deliveryError: row.delivery_error || null,
     total: Number(row.total),
     fee: row.fee == null ? null : Number(row.fee),
+    currency: row.currency || 'LKR',
     days: row.days == null ? null : Number(row.days),
     notes: row.notes || '',
     lastSyncedAt: toIso(row.last_synced_at),
@@ -258,21 +259,25 @@ async function applyEventToOrder(client, orderRow, evt) {
     );
     const nextPaymentStatus = derivePaymentStatus(evt.status, orderRow.payment_status);
 
+    const nextFailureError =
+      evt.status === 'FAILED' ? evt.failureReason || orderRow.delivery_error || null : null;
+
     await client.query(
       `UPDATE orders
        SET status = $1,
            delivery_status = $1,
            delivery_booking_state = 'BOOKED',
-           delivery_error = NULL,
-           remote_id = COALESCE(remote_id, $2),
-           tracking = COALESCE(tracking, $3),
-           order_status = $4,
-           payment_status = $5,
-           last_webhook_at = $6,
-           updated_at = $6
-       WHERE id = $7`,
+           delivery_error = $2,
+           remote_id = COALESCE(remote_id, $3),
+           tracking = COALESCE(tracking, $4),
+           order_status = $5,
+           payment_status = $6,
+           last_webhook_at = $7,
+           updated_at = $7
+       WHERE id = $8`,
       [
         evt.status,
+        nextFailureError,
         evt.remoteId,
         evt.trackingRef || null,
         nextOrderStatus,
@@ -285,6 +290,7 @@ async function applyEventToOrder(client, orderRow, evt) {
     orderRow.status = evt.status;
     orderRow.delivery_status = evt.status;
     orderRow.delivery_booking_state = 'BOOKED';
+    orderRow.delivery_error = nextFailureError;
     orderRow.remote_id = orderRow.remote_id || evt.remoteId;
     orderRow.tracking = orderRow.tracking || evt.trackingRef || null;
     orderRow.order_status = nextOrderStatus;
@@ -362,7 +368,7 @@ app.post(
         'sha256=' +
         crypto.createHmac('sha256', secret).update(`${ts}.`).update(req.body).digest('hex');
       const age = Date.now() / 1000 - Number(ts);
-      if (!timingSafeEqual(sig, expected) || age > 300 || age < -60) {
+      if (!timingSafeEqual(sig, expected) || Math.abs(age) > 300) {
         await upsertSetting('ZENTRO_WEBHOOK_STATUS', 'failed').catch(() => {});
         await upsertSetting(
           'ZENTRO_WEBHOOK_ERROR',
@@ -389,7 +395,7 @@ app.post(
           : isTestEvent
           ? 'TEST'
           : null);
-      const occurredMs = Date.parse(event.occurredAt);
+      const occurredMs = Date.parse(event.payload?.occurredAt || event.occurredAt);
       if (
         event.eventId !== id ||
         event.eventType !== headerType ||
@@ -827,7 +833,7 @@ app.get('/api/admin/orders', adminAuth, async (_req, res, next) => {
       `SELECT
          ref, remote_id, tracking, status, order_status, payment_status,
          delivery_provider, delivery_booking_state, delivery_status, delivery_error,
-         total, fee, days, last_synced_at, last_webhook_at, created_at, updated_at
+         total, fee, currency, days, last_synced_at, last_webhook_at, created_at, updated_at
        FROM orders
        ORDER BY id DESC
        LIMIT 100`
@@ -882,11 +888,11 @@ async function bookOrderWithSwiftDrop(ref, bodyObj, isRetry = false) {
     const r = await swiftdrop.createOrder(bodyObj);
     responseCode = r.code;
     if (![200, 201].includes(r.code)) {
-      const msg = formatGatewayError(r.code, r.data);
+      const msg = formatGatewayError(r.code, r.data, r.retryAfter);
       const failedOrder = await persistBookingFailure(ref, msg);
       return {
         ok: false,
-        httpStatus: r.code,
+        httpStatus: [401, 403].includes(r.code) ? 502 : r.code,
         message: msg,
         details: r.data,
         order: failedOrder,
@@ -940,10 +946,11 @@ async function bookOrderWithSwiftDrop(ref, bodyObj, isRetry = false) {
            order_status = $4,
            payment_status = $5,
            fee = $6,
-           days = $7,
+           currency = COALESCE($7, currency),
+           days = $8,
            last_synced_at = NOW(),
            updated_at = COALESCE(updated_at, NOW())
-       WHERE ref = $8`,
+       WHERE ref = $9`,
       [
         d.id,
         d.trackingRef,
@@ -951,6 +958,7 @@ async function bookOrderWithSwiftDrop(ref, bodyObj, isRetry = false) {
         nextOrderStatus,
         nextPaymentStatus,
         d.fee,
+        d.currency || 'LKR',
         d.estimatedDays,
         ref,
       ]
@@ -1001,7 +1009,7 @@ async function syncOrderWithSwiftDrop(orderRow) {
 
   const r = await swiftdrop.getOrder(orderRow.remote_id);
   if (r.code !== 200) {
-    const msg = formatGatewayError(r.code, r.data);
+    const msg = formatGatewayError(r.code, r.data, r.retryAfter);
     await query(
       'UPDATE orders SET delivery_error = $1, last_synced_at = NOW() WHERE ref = $2',
       [msg.slice(0, 500), orderRow.ref]
@@ -1058,16 +1066,18 @@ async function syncOrderWithSwiftDrop(orderRow) {
            order_status = $2,
            payment_status = $3,
            fee = COALESCE($4, fee),
-           days = COALESCE($5, days),
+           currency = COALESCE($5, currency),
+           days = COALESCE($6, days),
            delivery_error = NULL,
            last_synced_at = NOW(),
-           updated_at = CASE WHEN $6 THEN NOW() ELSE updated_at END
-       WHERE ref = $7`,
+           updated_at = CASE WHEN $7 THEN NOW() ELSE updated_at END
+       WHERE ref = $8`,
       [
         nextDeliveryStatus,
         nextOrderStatus,
         nextPaymentStatus,
         remote.fee,
+        remote.currency || 'LKR',
         remote.estimatedDays,
         advance,
         orderRow.ref,
@@ -1217,8 +1227,8 @@ app.post('/api/orders', async (req, res, next) => {
       });
     }
 
-    if (weight > 20) {
-      return fail(res, 400, 'Parcel exceeds 20 kg limit');
+    if (weight < 0.1 || weight > 20) {
+      return fail(res, 400, 'Parcel weight must be between 0.1 kg and 20 kg');
     }
 
     const weightKg = Number(weight.toFixed(2));
@@ -1410,7 +1420,31 @@ app.get('/api/orders/:ref', async (req, res, next) => {
     if (rows.length === 0 || !timingSafeEqual(rows[0].token, req.get('X-Order-Token'))) {
       return fail(res, 404, 'Order not found');
     }
-    return res.json(await buildDetailedOrderResponse(rows[0]));
+    let orderRow = rows[0];
+    if (orderRow.remote_id || orderRow.tracking) {
+      const pendingCheck = await query(
+        `SELECT 1 FROM webhook_events
+         WHERE applied = FALSE AND is_test = FALSE
+           AND (remote_id = $1 OR ($2::text IS NOT NULL AND tracking_ref = $2))
+         LIMIT 1`,
+        [orderRow.remote_id, orderRow.tracking]
+      );
+      if (pendingCheck.rows.length > 0) {
+        orderRow = await withTransaction(async (client) => {
+          const { rows: locked } = await client.query(
+            'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
+            [orderRow.id]
+          );
+          const current = locked[0];
+          await applyPendingWebhookEvents(client, current);
+          const { rows: updated } = await client.query('SELECT * FROM orders WHERE id = $1', [
+            orderRow.id,
+          ]);
+          return updated[0];
+        });
+      }
+    }
+    return res.json(await buildDetailedOrderResponse(orderRow));
   } catch (err) {
     return next(err);
   }
