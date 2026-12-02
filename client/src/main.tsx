@@ -80,6 +80,10 @@ type AdminSettings = {
     | 'Failed';
   lastWebhookAt: string | null;
   lastWebhookError: string | null;
+  senderName: string;
+  senderPhone: string;
+  senderAddress: string;
+  senderCity: string;
 };
 
 type WebhookEventRow = {
@@ -220,6 +224,8 @@ function App() {
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
 
   const [orders, setOrders] = useState<Order[]>([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
   const [saved, setSaved] = useState<Saved[]>(() => readStorage<Saved[]>('techmart-orders', []));
   const [pending, setPending] = useState<Saved | null>(() =>
     readStorage<Saved | null>('techmart-pending', null)
@@ -236,6 +242,10 @@ function App() {
   const [base, setBase] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [secret, setSecret] = useState('');
+  const [senderName, setSenderName] = useState('TechMart');
+  const [senderPhone, setSenderPhone] = useState('0771234567');
+  const [senderAddress, setSenderAddress] = useState('123 Example Road, Colombo');
+  const [senderCity, setSenderCity] = useState('Colombo');
   const [events, setEvents] = useState<WebhookEventRow[]>([]);
   const [adminOrders, setAdminOrders] = useState<AdminOrderRow[]>([]);
   const [adminStats, setAdminStats] = useState<AdminStats | null>(null);
@@ -254,25 +264,42 @@ function App() {
       .catch((e) => setNotice({ kind: 'error', text: (e as Error).message }));
   }, []);
 
-  const refreshOrders = async () => {
+  const refreshOrders = async (showLoading = false) => {
     if (!saved.length) {
       setOrders([]);
+      setOrdersError(null);
+      setOrdersLoading(false);
       return;
     }
+    if (showLoading) setOrdersLoading(true);
+    setOrdersError(null);
     const results = await Promise.allSettled(
       saved.map((s) =>
         api<Order>('/orders/' + s.ref, 'GET', undefined, { 'X-Order-Token': s.token })
       )
     );
-    setOrders(results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : [])));
+    const fulfilled = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (fulfilled.length === 0 && rejected.length > 0) {
+      const firstErr = rejected[0].reason as Error | undefined;
+      setOrdersError(firstErr?.message || 'Unable to load order tracking updates right now.');
+    } else {
+      fulfilled.sort((a, b) => {
+        const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+        const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+        return tb - ta;
+      });
+      setOrders(fulfilled);
+    }
+    if (showLoading) setOrdersLoading(false);
   };
 
   useEffect(() => {
     if (page !== 'orders') return;
-    void refreshOrders();
+    void refreshOrders(true);
     const tick = () => {
       if (document.visibilityState === 'visible') {
-        void refreshOrders();
+        void refreshOrders(false);
       }
     };
     const t = setInterval(tick, 10000);
@@ -400,12 +427,20 @@ function App() {
 
   const authHeaders = { Authorization: 'Bearer ' + auth };
 
+  const applySettingsToState = (d: AdminSettings) => {
+    setSettingsData(d);
+    setBase(d.baseUrl);
+    setSenderName(d.senderName || 'TechMart');
+    setSenderPhone(d.senderPhone || '0771234567');
+    setSenderAddress(d.senderAddress || '123 Example Road, Colombo');
+    setSenderCity(d.senderCity || 'Colombo');
+  };
+
   const loadSettings = async (tokenValue: string) => {
     const d = await api<AdminSettings>('/admin/settings', 'GET', undefined, {
       Authorization: 'Bearer ' + tokenValue,
     });
-    setSettingsData(d);
-    setBase(d.baseUrl);
+    applySettingsToState(d);
   };
 
   const loadAdminDashboard = async (tokenValue: string) => {
@@ -416,8 +451,7 @@ function App() {
       api<AdminOrderRow[]>('/admin/orders', 'GET', undefined, hdrs),
       api<AdminStats>('/admin/stats', 'GET', undefined, hdrs),
     ]);
-    setSettingsData(d);
-    setBase(d.baseUrl);
+    applySettingsToState(d);
     setEvents(evs);
     setAdminOrders(ords);
     setAdminStats(stats);
@@ -545,27 +579,29 @@ function App() {
   return (
     <>
       <header>
-        <button className="brand" onClick={() => go('shop')}>
-          Tech<span>Mart.</span>
-        </button>
-        <nav aria-label="Main navigation">
-          <button className={page === 'shop' ? 'nav-active' : ''} onClick={() => go('shop')}>
-            Discover
+        <div className="header-inner">
+          <button className="brand" onClick={() => go('shop')}>
+            Tech<span>Mart.</span>
           </button>
-          <button className={page === 'orders' ? 'nav-active' : ''} onClick={() => go('orders')}>
-            Track orders
+          <nav aria-label="Main navigation">
+            <button className={page === 'shop' ? 'nav-active' : ''} onClick={() => go('shop')}>
+              Discover
+            </button>
+            <button className={page === 'orders' ? 'nav-active' : ''} onClick={() => go('orders')}>
+              Track orders
+            </button>
+            <button className={page === 'admin' ? 'nav-active' : ''} onClick={() => go('admin')}>
+              Merchant settings
+            </button>
+          </nav>
+          <button
+            className="primary cart-pill"
+            onClick={() => go('cart')}
+            aria-label={`Shopping cart with ${count} items`}
+          >
+            Cart · {count}
           </button>
-          <button className={page === 'admin' ? 'nav-active' : ''} onClick={() => go('admin')}>
-            Merchant settings
-          </button>
-        </nav>
-        <button
-          className="primary cart-pill"
-          onClick={() => go('cart')}
-          aria-label={`Shopping cart with ${count} items`}
-        >
-          🛒 Cart · {count}
-        </button>
+        </div>
       </header>
 
       <main>
@@ -640,13 +676,25 @@ function App() {
                   <span className="eyebrow">CURATED FOR YOU · {filteredProducts.length} ITEMS</span>
                   <h2>Find your next favorite.</h2>
                 </div>
-                <input
-                  type="search"
-                  placeholder="Search phones, laptops, monitors…"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  aria-label="Search electronics catalog"
-                />
+                <div className="search-wrap">
+                  <input
+                    type="search"
+                    placeholder="Search phones, laptops, monitors…"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    aria-label="Search electronics catalog"
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      className="search-clear"
+                      onClick={() => setSearch('')}
+                      aria-label="Clear search"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="chips" role="tablist" aria-label="Product categories">
@@ -777,6 +825,7 @@ function App() {
                   <div className="qty-stepper">
                     <button
                       type="button"
+                      disabled={selectedProduct.stock <= 0 || detailQty <= 1}
                       onClick={() => setDetailQty((q) => Math.max(1, q - 1))}
                       aria-label="Decrease quantity"
                     >
@@ -785,6 +834,10 @@ function App() {
                     <span>{detailQty}</span>
                     <button
                       type="button"
+                      disabled={
+                        selectedProduct.stock <= 0 ||
+                        detailQty >= Math.min(10, selectedProduct.stock)
+                      }
                       onClick={() =>
                         setDetailQty((q) =>
                           Math.min(Math.min(10, Math.max(1, selectedProduct.stock)), q + 1)
@@ -960,7 +1013,8 @@ function App() {
                     <input
                       name="phone"
                       required
-                      pattern="(\+94|0)[0-9]{9}"
+                      pattern="(\+94|0)[\d\s\-]{9,13}"
+                      title="Enter a valid Sri Lankan mobile/landline number (e.g. 0771234567 or +94771234567)"
                       placeholder="0771234567"
                       value={draft.phone}
                       onChange={(e) => setDraft({ ...draft, phone: e.target.value })}
@@ -1159,7 +1213,30 @@ function App() {
             {confirmedOrder.deliveryError && (
               <p className="notice notice-error">{confirmedOrder.deliveryError}</p>
             )}
+
+            {confirmedOrder.items && confirmedOrder.items.length > 0 && (
+              <div className="review-box">
+                <h3>Purchased Items ({confirmedOrder.items.reduce((s, i) => s + i.qty, 0)})</h3>
+                {confirmedOrder.items.map((item) => (
+                  <div className="review-item" key={item.id}>
+                    {item.image && <img src={item.image} alt={item.name} />}
+                    <div>
+                      <strong>{item.name}</strong>
+                      <small>
+                        Qty {item.qty} × {money(item.price)}
+                      </small>
+                    </div>
+                    <strong>{money(item.lineTotal)}</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="cart-summary">
+              <div>
+                <span>Order Reference</span>
+                <strong>{confirmedOrder.ref}</strong>
+              </div>
               <div>
                 <span>Delivery Provider</span>
                 <strong>{confirmedOrder.deliveryProvider || 'SwiftDrop'}</strong>
@@ -1220,6 +1297,7 @@ function App() {
             <div className="checkout-actions">
               {confirmedOrder.deliveryBookingState !== 'BOOKED' && (
                 <button
+                  type="button"
                   className="primary"
                   disabled={busy}
                   onClick={() => void retryCustomerBooking(confirmedOrder.ref)}
@@ -1227,10 +1305,16 @@ function App() {
                   {busy ? 'Retrying SwiftDrop…' : 'Retry Delivery Booking'}
                 </button>
               )}
-              <button className="primary" onClick={() => go('orders')}>
+              <button
+                type="button"
+                className={confirmedOrder.deliveryBookingState === 'BOOKED' ? 'primary' : ''}
+                onClick={() => go('orders')}
+              >
                 Track Order
               </button>
-              <button onClick={() => go('shop')}>Continue Shopping</button>
+              <button type="button" onClick={() => go('shop')}>
+                Continue Shopping
+              </button>
             </div>
           </section>
         )}
@@ -1244,14 +1328,34 @@ function App() {
                   Live SwiftDrop delivery updates · Auto-refreshes every 10 seconds while visible.
                 </p>
               </div>
-              <button disabled={busy} onClick={() => void run(refreshOrders)}>
-                {busy ? 'Refreshing…' : 'Refresh'}
+              <button
+                type="button"
+                disabled={busy || ordersLoading}
+                onClick={() => void run(() => refreshOrders(true))}
+              >
+                {busy || ordersLoading ? 'Refreshing…' : 'Refresh'}
               </button>
             </div>
-            {!orders.length ? (
+            {ordersLoading && !orders.length ? (
+              <div className="empty-state">
+                <p>Loading your order tracking updates…</p>
+              </div>
+            ) : ordersError && !orders.length ? (
+              <div className="empty-state">
+                <p className="err-text">{ordersError}</p>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={busy || ordersLoading}
+                  onClick={() => void run(() => refreshOrders(true))}
+                >
+                  Retry
+                </button>
+              </div>
+            ) : !orders.length ? (
               <div className="empty-state">
                 <p>No orders available on this browser yet.</p>
-                <button className="primary" onClick={() => go('shop')}>
+                <button type="button" className="primary" onClick={() => go('shop')}>
                   Start shopping
                 </button>
               </div>
@@ -1263,12 +1367,14 @@ function App() {
                 );
                 const isBookingFailed = o.deliveryBookingState === 'FAILED';
                 const isDeliveryFailed = currentStatus === 'FAILED';
+                const isDelivered = currentStatus === 'DELIVERED';
                 return (
                   <article key={o.ref}>
                     <div className="order-card-head">
                       <div>
                         <small>
-                          {o.ref} · Provider: <strong>{o.deliveryProvider || 'SwiftDrop'}</strong>
+                          Order <strong>{o.ref}</strong> · Provider:{' '}
+                          <strong>{o.deliveryProvider || 'SwiftDrop'}</strong>
                         </small>
                         <h3>{o.tracking || 'Awaiting SwiftDrop tracking reference'}</h3>
                       </div>
@@ -1284,28 +1390,55 @@ function App() {
                         >
                           Booking: {o.deliveryBookingState || 'PENDING'}
                         </span>
-                        <span className={`status ${isDeliveryFailed ? 'status-failed' : ''}`}>
-                          {currentStatus}
+                        <span
+                          className={`status ${
+                            isDeliveryFailed
+                              ? 'status-failed'
+                              : isDelivered
+                              ? 'status-delivered'
+                              : ''
+                          }`}
+                        >
+                          {currentStatus.replaceAll('_', ' ')}
                         </span>
                       </div>
                     </div>
 
-                    <p className="muted">
-                      Order: <strong>{o.orderStatus || 'PLACED'}</strong> · Payment:{' '}
-                      <strong>{formatPaymentStatus(o.paymentStatus)}</strong> · Products:{' '}
-                      <strong>{money(o.total)}</strong> · Delivery fee:{' '}
-                      <strong>{o.fee == null ? 'Pending' : money(o.fee)}</strong> · ETA:{' '}
-                      <strong>{o.days ?? '—'} days</strong>
-                    </p>
-                    <p className="muted">
-                      {o.recipientName ? `Recipient: ${o.recipientName}` : ''}
-                      {o.recipientCity ? ` (${o.recipientCity})` : ''}
-                      {' · '}Latest update: <strong>{fmtDate(o.updatedAt || o.lastSyncedAt || o.createdAt)}</strong>
-                    </p>
+                    <div className="order-summary-grid">
+                      <div className="order-summary-cell">
+                        <span>Order / Payment</span>
+                        <strong>
+                          {o.orderStatus || 'PLACED'} · {formatPaymentStatus(o.paymentStatus)}
+                        </strong>
+                      </div>
+                      <div className="order-summary-cell">
+                        <span>Order Total</span>
+                        <strong>
+                          {o.fee == null ? money(o.total) : money(o.total + o.fee)}
+                        </strong>
+                        <small>
+                          {o.fee == null
+                            ? 'Delivery fee pending'
+                            : `Incl. ${money(o.fee)} delivery`}
+                        </small>
+                      </div>
+                      <div className="order-summary-cell">
+                        <span>Recipient & ETA</span>
+                        <strong>
+                          {o.recipientName || 'Customer'}
+                          {o.recipientCity ? ` (${o.recipientCity})` : ''}
+                        </strong>
+                        <small>{o.days != null ? `${o.days} day(s) ETA` : 'ETA pending'}</small>
+                      </div>
+                      <div className="order-summary-cell">
+                        <span>Last Updated</span>
+                        <strong>{fmtDate(o.updatedAt || o.lastSyncedAt || o.createdAt)}</strong>
+                      </div>
+                    </div>
 
                     {o.deliveryError && (
                       <p className="notice notice-error">
-                        Delivery booking issue: {o.deliveryError}
+                        Delivery issue: {o.deliveryError}
                       </p>
                     )}
 
@@ -1319,12 +1452,23 @@ function App() {
                       </div>
                     )}
 
-                    <div className="steps">
-                      {TIMELINE_STEPS.map((s, i) => (
-                        <span key={s} className={i <= activeIdx ? 'done' : ''}>
-                          {s.replaceAll('_', ' ')}
-                        </span>
-                      ))}
+                    <div className="steps" aria-label="Delivery progress">
+                      {TIMELINE_STEPS.map((s, i) => {
+                        const cls =
+                          i < activeIdx
+                            ? 'done'
+                            : i === activeIdx
+                            ? isDelivered
+                              ? 'done'
+                              : 'step-current'
+                            : '';
+                        return (
+                          <span key={s} className={cls}>
+                            {i < activeIdx || (i === activeIdx && isDelivered) ? '✓ ' : ''}
+                            {s.replaceAll('_', ' ')}
+                          </span>
+                        );
+                      })}
                       {isDeliveryFailed && <span className="step-failed">FAILED</span>}
                     </div>
 
@@ -1493,13 +1637,20 @@ function App() {
                       const res = await api<{ message: string; settings: AdminSettings }>(
                         '/admin/settings',
                         'POST',
-                        { baseUrl: base, key: apiKey, secret },
+                        {
+                          baseUrl: base,
+                          key: apiKey,
+                          secret,
+                          senderName,
+                          senderPhone,
+                          senderAddress,
+                          senderCity,
+                        },
                         authHeaders
                       );
                       setApiKey('');
                       setSecret('');
-                      setSettingsData(res.settings);
-                      setBase(res.settings.baseUrl);
+                      applySettingsToState(res.settings);
                       setNotice({ kind: 'info', text: res.message });
                     });
                   }}
@@ -1513,33 +1664,99 @@ function App() {
                       placeholder="https://..."
                     />
                   </label>
-                  <label>
-                    Merchant API key
-                    <input
-                      type="password"
-                      value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
-                      placeholder="zn_live_… (leave blank to keep encrypted key)"
-                    />
-                  </label>
-                  <label>
-                    Webhook signing secret
-                    <input
-                      type="password"
-                      value={secret}
-                      onChange={(e) => setSecret(e.target.value)}
-                      placeholder="whsec_… (leave blank to keep encrypted secret)"
-                    />
-                  </label>
+                  <div className="form-row">
+                    <label>
+                      Merchant API key
+                      <input
+                        type="password"
+                        value={apiKey}
+                        onChange={(e) => setApiKey(e.target.value)}
+                        placeholder="zn_live_… (leave blank to keep encrypted key)"
+                      />
+                    </label>
+                    <label>
+                      Webhook signing secret
+                      <input
+                        type="password"
+                        value={secret}
+                        onChange={(e) => setSecret(e.target.value)}
+                        placeholder="whsec_… (leave blank to keep encrypted secret)"
+                      />
+                    </label>
+                  </div>
+                  <div className="form-row">
+                    <label>
+                      Sender business name
+                      <input
+                        value={senderName}
+                        onChange={(e) => setSenderName(e.target.value)}
+                        required
+                        maxLength={100}
+                        placeholder="TechMart"
+                      />
+                    </label>
+                    <label>
+                      Sender phone
+                      <input
+                        value={senderPhone}
+                        onChange={(e) => setSenderPhone(e.target.value)}
+                        required
+                        pattern="(\+94|0)[\d\s\-]{9,13}"
+                        placeholder="0771234567"
+                      />
+                    </label>
+                  </div>
+                  <div className="form-row">
+                    <label>
+                      Sender pickup address
+                      <input
+                        value={senderAddress}
+                        onChange={(e) => setSenderAddress(e.target.value)}
+                        required
+                        maxLength={255}
+                        placeholder="123 Example Road, Colombo"
+                      />
+                    </label>
+                    <label>
+                      Sender city
+                      <input
+                        value={senderCity}
+                        onChange={(e) => setSenderCity(e.target.value)}
+                        required
+                        maxLength={100}
+                        placeholder="Colombo"
+                      />
+                    </label>
+                  </div>
                   <label>
                     Production webhook receiver URL
-                    <input
-                      readOnly
-                      value={
-                        settingsData?.webhookUrl ||
-                        'Configure PUBLIC_URL or deploy to Vercel for HTTPS webhook URL'
-                      }
-                    />
+                    <div className="input-copy-row">
+                      <input
+                        readOnly
+                        value={
+                          settingsData?.webhookUrl ||
+                          'Configure PUBLIC_URL or deploy to Vercel for HTTPS webhook URL'
+                        }
+                      />
+                      {settingsData?.webhookUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard
+                              ?.writeText(settingsData.webhookUrl)
+                              .then(() =>
+                                setNotice({
+                                  kind: 'success',
+                                  text: 'Webhook receiver URL copied to clipboard.',
+                                })
+                              )
+                              .catch(() => {});
+                          }}
+                        >
+                          Copy
+                        </button>
+                      )}
+                    </div>
                   </label>
                   <button className="primary" disabled={busy}>
                     {busy ? 'Saving…' : 'Save integration'}
