@@ -154,7 +154,14 @@ async function main() {
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'desktop-catalog.png'), fullPage: false });
     await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
 
-    // 2. Tablet & Mobile view checks
+    // 2. Laptop (1280px), Tablet (768px) & Mobile (390px) view checks
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForTimeout(150);
+    const laptopOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth
+    );
+    assert(!laptopOverflow, 'Laptop (1280px) horizontal overflow detected');
+
     await page.setViewportSize({ width: 768, height: 1024 });
     await page.waitForTimeout(200);
     const tabletOverflow = await page.evaluate(
@@ -170,10 +177,17 @@ async function main() {
     );
     assert(!mobileOverflow, 'Mobile horizontal overflow detected');
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'mobile-shop.png'), fullPage: false });
-    console.log('✓ Desktop (1440px), Tablet (768px), and Mobile (390px) responsive checks passed');
+    console.log('✓ Desktop (1440px), Laptop (1280px), Tablet (768px), and Mobile (390px) responsive checks passed');
 
     // Back to desktop for interactive user journey
     await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Verify Merchant Settings is NOT in customer navbar
+    const navMerchantCount = await page
+      .locator('header nav')
+      .getByRole('button', { name: /Merchant settings/i })
+      .count();
+    assert(navMerchantCount === 0, 'Merchant settings must not appear in public customer navbar');
 
     // 3. Category & Search & Footer link check
     await page.getByRole('button', { name: 'Monitors', exact: true }).first().click();
@@ -209,7 +223,7 @@ async function main() {
     console.log('✓ Short-page footer bottom placement verified (no content overlap)');
 
     // 5. Product details -> Add to Cart -> Reload persistence -> Buy Now -> Checkout -> Order Review
-    await page.getByRole('button', { name: 'Discover', exact: true }).click();
+    await page.getByRole('button', { name: 'Shop', exact: true }).click();
     await page.locator('.product-card').first().getByRole('button', { name: 'Details', exact: true }).click();
     await page.waitForSelector('.product-detail');
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'desktop-product-detail.png') });
@@ -224,7 +238,7 @@ async function main() {
     await page.getByRole('button', { name: /Remove/i }).click();
     assert(await page.locator('.empty-state').isVisible(), 'Cart should be empty after Remove');
 
-    await page.getByRole('button', { name: 'Discover', exact: true }).click();
+    await page.getByRole('button', { name: 'Shop', exact: true }).click();
     await page.getByLabel('Search electronics catalog').fill('AirPods');
     await page.locator('.product-card').first().getByRole('button', { name: 'Details', exact: true }).click();
     await page.getByRole('button', { name: 'Buy Now' }).click();
@@ -275,12 +289,37 @@ async function main() {
 
     await page.getByRole('button', { name: 'Track Order', exact: true }).click();
     await page.waitForSelector('.steps');
+    await page.waitForSelector('.order-detail-grid');
+    await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'desktop-order-detail.png') });
+
+    // Verify My Orders persists even if localStorage is cleared (via HttpOnly session cookie)
+    await page.evaluate(() => localStorage.removeItem('techmart-orders'));
+    const ordersResp1 = page.waitForResponse(
+      (r) => r.url().endsWith('/api/customer/orders') && r.request().method() === 'GET'
+    );
+    await page.getByRole('button', { name: '← Back to My Orders' }).click();
+    await ordersResp1;
+    await page.waitForSelector('.order-list-card');
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForSelector('.order-list-card');
+    const myOrdersText = await page.locator('.order-list-card').first().innerText();
+    assert(myOrdersText.includes(orderJson.ref), 'My Orders should persist order via server session');
+    await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'desktop-my-orders.png') });
+
+    // Cross-customer isolation: fresh browser context cannot see Customer A's order without token
+    const contextB = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const pageB = await contextB.newPage();
+    const unauthOrderRes = await pageB.request.get(`${baseUrl}/api/orders/${orderJson.ref}`);
+    assert(unauthOrderRes.status() === 404, `Customer B must get 404 for Customer A order, got ${unauthOrderRes.status()}`);
+    await pageB.goto(`${baseUrl}/orders`, { waitUntil: 'networkidle' });
+    assert((await pageB.locator('.order-list-card').count()) === 0, 'Customer B must see 0 orders');
+    await contextB.close();
     console.log(
-      '✓ Full UI customer journey (Details -> Cart -> Checkout -> Review -> Confirm -> Track) passed'
+      '✓ Full UI customer journey, My Orders session persistence & cross-customer isolation passed'
     );
 
-    // 6. Merchant Settings UI check
-    await page.getByRole('button', { name: 'Merchant settings', exact: true }).click();
+    // 6. Separate Admin Portal UI check (via footer Admin Portal link)
+    await page.locator('footer').getByRole('button', { name: 'Admin Portal', exact: true }).click();
     await page.locator('input[name="password"]').fill(process.env.ADMIN_PASSWORD || '');
     await page.getByRole('button', { name: 'Sign in' }).click();
     await page.waitForSelector('.status-grid');
@@ -289,7 +328,7 @@ async function main() {
     await page.getByRole('button', { name: 'Refresh history' }).click();
     await page.waitForTimeout(300);
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'desktop-admin.png') });
-    console.log('✓ Merchant Settings UI login, connection test, and history verified');
+    console.log('✓ Separate Admin Portal UI login, connection test, and history verified');
 
     assert(consoleErrors.length === 0, `Console errors observed: ${consoleErrors.join(' | ')}`);
     assert(failedRequests.length === 0, `Failed network requests: ${failedRequests.join(' | ')}`);
