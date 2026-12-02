@@ -50,6 +50,16 @@ function getEnvSettingFallback(key) {
   return '';
 }
 
+const NON_EMPTY_FALLBACK_KEYS = new Set([
+  'ZENTRO_BASE_URL',
+  'ZENTRO_API_KEY',
+  'ZENTRO_WEBHOOK_SECRET',
+  'SENDER_NAME',
+  'SENDER_PHONE',
+  'SENDER_ADDRESS',
+  'SENDER_CITY',
+]);
+
 async function getSetting(key, client = null) {
   const runner = client ? client.query.bind(client) : query;
   const { rows } = await runner(
@@ -58,7 +68,10 @@ async function getSetting(key, client = null) {
   );
   if (rows.length > 0) {
     const row = rows[0];
-    return row.is_encrypted ? decryptSecret(row.value) : row.value;
+    const val = row.is_encrypted ? decryptSecret(row.value) : row.value;
+    if (val || !NON_EMPTY_FALLBACK_KEYS.has(key)) {
+      return val;
+    }
   }
   return getEnvSettingFallback(key);
 }
@@ -438,14 +451,16 @@ app.post(
         if (inserted.rows.length === 0) {
           duplicate = true;
         } else if (!isTestEvent) {
+          const externalRef = event.payload?.externalOrderRef || null;
           const { rows: orderRows } = await client.query(
             `SELECT *
              FROM orders
              WHERE remote_id = $1
                 OR ($2::text IS NOT NULL AND tracking = $2)
+                OR ($3::text IS NOT NULL AND ref = $3)
              LIMIT 1
              FOR UPDATE`,
-            [aggregateId, trackingRef]
+            [aggregateId, trackingRef, externalRef]
           );
 
           if (orderRows.length > 0) {
@@ -583,6 +598,10 @@ async function buildAdminSettingsPayload() {
     storedHookStatus,
     lastWebhookAt,
     lastWebhookErr,
+    senderName,
+    senderPhone,
+    senderAddress,
+    senderCity,
   ] = await Promise.all([
     getSetting('ZENTRO_BASE_URL'),
     getSetting('ZENTRO_API_KEY'),
@@ -593,6 +612,10 @@ async function buildAdminSettingsPayload() {
     getSetting('ZENTRO_WEBHOOK_STATUS'),
     getSetting('ZENTRO_WEBHOOK_LAST_EVENT_AT'),
     getSetting('ZENTRO_WEBHOOK_ERROR'),
+    getSetting('SENDER_NAME'),
+    getSetting('SENDER_PHONE'),
+    getSetting('SENDER_ADDRESS'),
+    getSetting('SENDER_CITY'),
   ]);
 
   const originInfo = resolveTrustedProductionOrigin();
@@ -626,6 +649,10 @@ async function buildAdminSettingsPayload() {
     webhookStatus,
     lastWebhookAt: lastWebhookAt || null,
     lastWebhookError: lastWebhookErr || null,
+    senderName: senderName || 'TechMart',
+    senderPhone: senderPhone || '0771234567',
+    senderAddress: senderAddress || '123 Example Road, Colombo',
+    senderCity: senderCity || 'Colombo',
   };
 }
 
@@ -639,7 +666,15 @@ app.get('/api/admin/settings', adminAuth, async (_req, res, next) => {
 
 app.post('/api/admin/settings', adminAuth, async (req, res, next) => {
   try {
-    const { baseUrl, key, secret } = req.body || {};
+    const {
+      baseUrl,
+      key,
+      secret,
+      senderName,
+      senderPhone,
+      senderAddress,
+      senderCity,
+    } = req.body || {};
 
     let validatedBase;
     try {
@@ -655,6 +690,16 @@ app.post('/api/admin/settings', adminAuth, async (req, res, next) => {
       return fail(res, 400, 'Invalid signing secret prefix (expected whsec_)');
     }
 
+    const cleanSenderName = typeof senderName === 'string' ? senderName.trim() : undefined;
+    const cleanSenderPhone =
+      typeof senderPhone === 'string' ? senderPhone.replace(/[\s-]/g, '').trim() : undefined;
+    const cleanSenderAddress = typeof senderAddress === 'string' ? senderAddress.trim() : undefined;
+    const cleanSenderCity = typeof senderCity === 'string' ? senderCity.trim() : undefined;
+
+    if (cleanSenderPhone !== undefined && cleanSenderPhone && !/^(\+94|0)\d{9}$/.test(cleanSenderPhone)) {
+      return fail(res, 400, 'Invalid sender phone number (expected Sri Lanka 07XXXXXXXX or +947XXXXXXXX)');
+    }
+
     const previousBase = await getSetting('ZENTRO_BASE_URL');
 
     await withTransaction(async (client) => {
@@ -665,6 +710,10 @@ app.post('/api/admin/settings', adminAuth, async (req, res, next) => {
         await setSetting(client, 'ZENTRO_WEBHOOK_STATUS', 'waiting');
         await setSetting(client, 'ZENTRO_WEBHOOK_ERROR', '');
       }
+      if (cleanSenderName) await setSetting(client, 'SENDER_NAME', cleanSenderName);
+      if (cleanSenderPhone) await setSetting(client, 'SENDER_PHONE', cleanSenderPhone);
+      if (cleanSenderAddress) await setSetting(client, 'SENDER_ADDRESS', cleanSenderAddress);
+      if (cleanSenderCity) await setSetting(client, 'SENDER_CITY', cleanSenderCity);
 
       if (validatedBase !== previousBase || key) {
         await setSetting(client, 'ZENTRO_CONNECTION_STATUS', 'unverified');
@@ -1059,6 +1108,11 @@ async function syncOrderWithSwiftDrop(orderRow) {
       current.payment_status
     );
 
+    const nextFailureError =
+      nextDeliveryStatus === 'FAILED'
+        ? remote.failureReason || current.delivery_error || null
+        : null;
+
     await client.query(
       `UPDATE orders
        SET status = $1,
@@ -1068,10 +1122,10 @@ async function syncOrderWithSwiftDrop(orderRow) {
            fee = COALESCE($4, fee),
            currency = COALESCE($5, currency),
            days = COALESCE($6, days),
-           delivery_error = NULL,
+           delivery_error = $7,
            last_synced_at = NOW(),
-           updated_at = CASE WHEN $7 THEN NOW() ELSE updated_at END
-       WHERE ref = $8`,
+           updated_at = CASE WHEN $8 THEN NOW() ELSE updated_at END
+       WHERE ref = $9`,
       [
         nextDeliveryStatus,
         nextOrderStatus,
@@ -1079,6 +1133,7 @@ async function syncOrderWithSwiftDrop(orderRow) {
         remote.fee,
         remote.currency || 'LKR',
         remote.estimatedDays,
+        nextFailureError,
         advance,
         orderRow.ref,
       ]
@@ -1089,6 +1144,7 @@ async function syncOrderWithSwiftDrop(orderRow) {
         orderId: current.id,
         status: nextDeliveryStatus,
         source: 'API_SYNC',
+        failureReason: nextDeliveryStatus === 'FAILED' ? nextFailureError : null,
         occurredAt: new Date().toISOString(),
       });
     }
@@ -1240,13 +1296,20 @@ app.post('/api/orders', async (req, res, next) => {
       .join(', ')
       .slice(0, 200);
 
+    const [senderName, senderPhone, senderAddress, senderCity] = await Promise.all([
+      getSetting('SENDER_NAME'),
+      getSetting('SENDER_PHONE'),
+      getSetting('SENDER_ADDRESS'),
+      getSetting('SENDER_CITY'),
+    ]);
+
     const body = {
       externalOrderRef: ref,
       sender: {
-        name: process.env.SENDER_NAME || 'TechMart',
-        phone: process.env.SENDER_PHONE || '0771234567',
-        address: process.env.SENDER_ADDRESS || '123 Example Road, Colombo',
-        city: process.env.SENDER_CITY || 'Colombo',
+        name: senderName || 'TechMart',
+        phone: senderPhone || '0771234567',
+        address: senderAddress || '123 Example Road, Colombo',
+        city: senderCity || 'Colombo',
       },
       recipient: {
         name: name.trim(),
@@ -1338,7 +1401,7 @@ app.post('/api/orders', async (req, res, next) => {
       return fail(res, 409, 'Order reference conflict');
     }
     if (existing.completed) {
-      return res.json(publicOrder(existing.completed));
+      return res.json(await buildDetailedOrderResponse(existing.completed));
     }
 
     try {
@@ -1351,16 +1414,18 @@ app.post('/api/orders', async (req, res, next) => {
         return res.status(result.httpStatus).json({
           message: result.message,
           details: result.details,
-          order: result.order ? publicOrder(result.order) : null,
+          order: result.order ? await buildDetailedOrderResponse(result.order) : null,
           retryable: true,
         });
       }
-      return res.status(result.httpStatus).json(publicOrder(result.order));
+      return res
+        .status(result.httpStatus)
+        .json(await buildDetailedOrderResponse(result.order));
     } catch (err) {
       const failedOrder = await persistBookingFailure(ref, err.message).catch(() => null);
       return fail(res, err.status || 502, err.message, {
         details: err.details,
-        order: failedOrder ? publicOrder(failedOrder) : null,
+        order: failedOrder ? await buildDetailedOrderResponse(failedOrder) : null,
         retryable: true,
       });
     }

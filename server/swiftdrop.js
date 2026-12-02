@@ -13,6 +13,7 @@ export const DELIVERY_STATUS_RANK = {
 export function shouldAdvanceStatus(currentStatus, nextStatus, currentUpdatedAt, nextOccurredAt) {
   if (!nextStatus) return false;
   if (!currentStatus) return true;
+  if (currentStatus === 'DELIVERED' && nextStatus !== 'DELIVERED') return false;
 
   if (nextOccurredAt && currentUpdatedAt) {
     const currMs = Date.parse(currentUpdatedAt);
@@ -146,6 +147,7 @@ export function extractOrderPayload(payload) {
     fee: candidate.fee ?? candidate.deliveryFee ?? null,
     currency: candidate.currency || 'LKR',
     estimatedDays: candidate.estimatedDays ?? candidate.estimated_days ?? null,
+    failureReason: candidate.failureReason || candidate.failure_reason || null,
     createdAt: candidate.createdAt || null,
   };
 }
