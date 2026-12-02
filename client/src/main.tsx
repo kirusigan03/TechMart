@@ -48,10 +48,13 @@ type Order = {
   days: number | null;
   notes?: string;
   recipientName?: string;
+  recipientPhone?: string;
+  recipientAddress?: string;
   recipientCity?: string;
   destinationType?: 'SAME_CITY' | 'OTHER_DISTRICT';
   isExpress?: boolean;
   weightKg?: number;
+  accessToken?: string;
   lastSyncedAt?: string | null;
   lastWebhookAt?: string | null;
   createdAt?: string;
@@ -123,7 +126,15 @@ type DeliveryDraft = {
   notes: string;
 };
 
-type Page = 'shop' | 'product' | 'cart' | 'checkout' | 'confirmation' | 'orders' | 'admin';
+type Page =
+  | 'shop'
+  | 'product'
+  | 'cart'
+  | 'checkout'
+  | 'confirmation'
+  | 'orders'
+  | 'order-detail'
+  | 'admin';
 
 const TIMELINE_STEPS = [
   'CREATED',
@@ -163,6 +174,7 @@ async function api<T>(
 ): Promise<T> {
   const r = await fetch('/api' + url, {
     method,
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -194,14 +206,46 @@ function readStorage<T>(key: string, fallback: T): T {
   }
 }
 
+function parseRouteFromLocation(): { page: Page; orderRef: string | null } {
+  const path = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (path === '/admin') return { page: 'admin', orderRef: null };
+  if (path === '/cart') return { page: 'cart', orderRef: null };
+  if (path === '/checkout') return { page: 'checkout', orderRef: null };
+  if (path === '/orders') return { page: 'orders', orderRef: null };
+  if (path.startsWith('/orders/')) {
+    const ref = decodeURIComponent(path.slice('/orders/'.length));
+    return ref ? { page: 'order-detail', orderRef: ref } : { page: 'orders', orderRef: null };
+  }
+  return { page: 'shop', orderRef: null };
+}
+
+function pathForPage(page: Page, orderRef?: string | null): string {
+  switch (page) {
+    case 'admin':
+      return '/admin';
+    case 'cart':
+      return '/cart';
+    case 'checkout':
+      return '/checkout';
+    case 'orders':
+      return '/orders';
+    case 'order-detail':
+      return orderRef ? `/orders/${encodeURIComponent(orderRef)}` : '/orders';
+    default:
+      return '/';
+  }
+}
+
 function App() {
+  const initialRoute = parseRouteFromLocation();
   const [products, setProducts] = useState<Product[]>([]);
   const [category, setCategory] = useState('All');
   const [search, setSearch] = useState('');
+  const [catMenuOpen, setCatMenuOpen] = useState(false);
   const [cart, setCart] = useState<Record<string, number>>(() =>
     readStorage<Record<string, number>>('techmart-cart', {})
   );
-  const [page, setPage] = useState<Page>('shop');
+  const [page, setPage] = useState<Page>(initialRoute.page);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailQty, setDetailQty] = useState(1);
 
@@ -226,6 +270,15 @@ function App() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [ordersError, setOrdersError] = useState<string | null>(null);
+  const [selectedOrderRef, setSelectedOrderRef] = useState<string | null>(initialRoute.orderRef);
+  const [activeOrder, setActiveOrder] = useState<Order | null>(null);
+  const [orderDetailLoading, setOrderDetailLoading] = useState(false);
+  const [orderDetailError, setOrderDetailError] = useState<string | null>(null);
+
+  const [showAccessForm, setShowAccessForm] = useState(false);
+  const [accessRef, setAccessRef] = useState('');
+  const [accessToken, setAccessToken] = useState('');
+
   const [saved, setSaved] = useState<Saved[]>(() => readStorage<Saved[]>('techmart-orders', []));
   const [pending, setPending] = useState<Saved | null>(() =>
     readStorage<Saved | null>('techmart-pending', null)
@@ -249,6 +302,30 @@ function App() {
   const [events, setEvents] = useState<WebhookEventRow[]>([]);
   const [adminOrders, setAdminOrders] = useState<AdminOrderRow[]>([]);
   const [adminStats, setAdminStats] = useState<AdminStats | null>(null);
+  const [adminSelectedOrder, setAdminSelectedOrder] = useState<AdminOrderRow | null>(null);
+
+  const catDropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseRouteFromLocation();
+      setPage(next.page);
+      setSelectedOrderRef(next.orderRef);
+      setNotice(null);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    const onClickOutside = (e: MouseEvent) => {
+      if (catDropdownRef.current && !catDropdownRef.current.contains(e.target as Node)) {
+        setCatMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onClickOutside);
+    return () => document.removeEventListener('mousedown', onClickOutside);
+  }, []);
 
   useEffect(() => {
     try {
@@ -264,34 +341,126 @@ function App() {
       .catch((e) => setNotice({ kind: 'error', text: (e as Error).message }));
   }, []);
 
+  // Sync any existing localStorage tokens to server session & handle ?order=...&token=... deep link
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const linkOrder = params.get('order')?.trim();
+    const linkToken = params.get('token')?.trim();
+
+    const initOwnership = async () => {
+      if (saved.length > 0) {
+        await api('/customer/orders/sync-tokens', 'POST', { entries: saved }).catch(() => {});
+      }
+      if (linkOrder && linkToken) {
+        try {
+          const unlocked = await api<Order>('/orders/access', 'POST', {
+            ref: linkOrder,
+            token: linkToken,
+          });
+          setSaved((prev) => {
+            const next = [
+              ...prev.filter((x) => x.ref !== unlocked.ref),
+              { ref: unlocked.ref, token: unlocked.accessToken || linkToken },
+            ];
+            try {
+              localStorage.setItem('techmart-orders', JSON.stringify(next));
+            } catch {
+              // ignore
+            }
+            return next;
+          });
+          setActiveOrder(unlocked);
+          setSelectedOrderRef(unlocked.ref);
+          setPage('order-detail');
+          window.history.replaceState(null, '', `/orders/${encodeURIComponent(unlocked.ref)}`);
+        } catch (err) {
+          setNotice({ kind: 'error', text: (err as Error).message });
+        }
+      }
+    };
+    void initOwnership();
+  }, []);
+
+  const persistSavedEntry = (ref: string, token: string) => {
+    setSaved((prev) => {
+      const next = [...prev.filter((x) => x.ref !== ref), { ref, token }];
+      try {
+        localStorage.setItem('techmart-orders', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
   const refreshOrders = async (showLoading = false) => {
-    if (!saved.length) {
-      setOrders([]);
-      setOrdersError(null);
-      setOrdersLoading(false);
-      return;
-    }
     if (showLoading) setOrdersLoading(true);
     setOrdersError(null);
-    const results = await Promise.allSettled(
-      saved.map((s) =>
-        api<Order>('/orders/' + s.ref, 'GET', undefined, { 'X-Order-Token': s.token })
-      )
-    );
-    const fulfilled = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
-    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
-    if (fulfilled.length === 0 && rejected.length > 0) {
-      const firstErr = rejected[0].reason as Error | undefined;
-      setOrdersError(firstErr?.message || 'Unable to load order tracking updates right now.');
-    } else {
-      fulfilled.sort((a, b) => {
+    try {
+      const sessionRes = await api<{ orders: Order[]; hasSession: boolean }>('/customer/orders');
+      const byRef = new Map<string, Order>();
+      for (const o of sessionRes.orders) {
+        byRef.set(o.ref, o);
+      }
+      // Fallback: check any localStorage entries not yet returned by session
+      const missingLocal = saved.filter((s) => !byRef.has(s.ref));
+      if (missingLocal.length > 0) {
+        const localResults = await Promise.allSettled(
+          missingLocal.map((s) =>
+            api<Order>('/orders/' + encodeURIComponent(s.ref), 'GET', undefined, {
+              'X-Order-Token': s.token,
+            })
+          )
+        );
+        for (const r of localResults) {
+          if (r.status === 'fulfilled') {
+            byRef.set(r.value.ref, r.value);
+          }
+        }
+      }
+      const list = Array.from(byRef.values()).sort((a, b) => {
         const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
         const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
         return tb - ta;
       });
-      setOrders(fulfilled);
+      setOrders(list);
+    } catch (err) {
+      setOrdersError((err as Error).message || 'Unable to load your orders right now.');
+    } finally {
+      if (showLoading) setOrdersLoading(false);
     }
-    if (showLoading) setOrdersLoading(false);
+  };
+
+  const loadOrderDetail = async (ref: string, showLoading = false) => {
+    if (showLoading) setOrderDetailLoading(true);
+    setOrderDetailError(null);
+    try {
+      const localEntry = saved.find((s) => s.ref === ref);
+      const headers: Record<string, string> = localEntry
+        ? { 'X-Order-Token': localEntry.token }
+        : {};
+      const detail = await api<Order>(
+        `/orders/${encodeURIComponent(ref)}`,
+        'GET',
+        undefined,
+        headers
+      );
+      setActiveOrder(detail);
+      setOrders((prev) =>
+        prev.some((o) => o.ref === detail.ref)
+          ? prev.map((o) => (o.ref === detail.ref ? detail : o))
+          : [detail, ...prev]
+      );
+    } catch (err) {
+      const apiErr = err as ApiError;
+      setOrderDetailError(
+        apiErr.status === 404
+          ? 'Order not found or missing customer authorization. Enter your Order Reference and Access Token to unlock it.'
+          : apiErr.message || 'Unable to load order details.'
+      );
+    } finally {
+      if (showLoading) setOrderDetailLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -308,7 +477,23 @@ function App() {
       clearInterval(t);
       document.removeEventListener('visibilitychange', tick);
     };
-  }, [page, saved]);
+  }, [page]);
+
+  useEffect(() => {
+    if (page !== 'order-detail' || !selectedOrderRef) return;
+    void loadOrderDetail(selectedOrderRef, !activeOrder || activeOrder.ref !== selectedOrderRef);
+    const tick = () => {
+      if (document.visibilityState === 'visible') {
+        void loadOrderDetail(selectedOrderRef, false);
+      }
+    };
+    const t = setInterval(tick, 10000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [page, selectedOrderRef]);
 
   const categories = useMemo(() => {
     const unique = Array.from(new Set(products.map((p) => p.category)));
@@ -358,10 +543,30 @@ function App() {
     [products, selectedId]
   );
 
-  const go = (nextPage: Page) => {
+  const go = (nextPage: Page, opts?: { orderRef?: string | null; openAccess?: boolean }) => {
+    const nextOrderRef = opts?.orderRef ?? null;
     setPage(nextPage);
+    setSelectedOrderRef(nextOrderRef);
+    setCatMenuOpen(false);
     setNotice(null);
+    if (opts?.openAccess !== undefined) {
+      setShowAccessForm(opts.openAccess);
+    }
+    const targetPath = pathForPage(nextPage, nextOrderRef);
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const openOrderDetail = (order: Order | string) => {
+    if (typeof order === 'string') {
+      setActiveOrder(null);
+      go('order-detail', { orderRef: order });
+    } else {
+      setActiveOrder(order);
+      go('order-detail', { orderRef: order.ref });
+    }
   };
 
   const openCategory = (cat: string) => {
@@ -509,28 +714,26 @@ function App() {
         items: cartItems.map((x) => ({ id: x.product.id, qty: x.qty })),
       });
 
-      const nextSaved = [...saved.filter((x) => x.ref !== refToken.ref), refToken];
-      setSaved(nextSaved);
-      localStorage.setItem('techmart-orders', JSON.stringify(nextSaved));
+      persistSavedEntry(refToken.ref, refToken.token);
       localStorage.removeItem('techmart-pending');
       setPending(null);
       setCart({});
       setCheckoutStep('details');
       setConfirmedOrder(order);
+      setActiveOrder(order);
       setPage('confirmation');
       window.scrollTo({ top: 0, behavior: 'smooth' });
       api<Product[]>('/products').then(setProducts).catch(() => {});
     } catch (e) {
       const apiErr = e as ApiError;
       if (apiErr.order && apiErr.retryable) {
-        const nextSaved = [...saved.filter((x) => x.ref !== refToken.ref), refToken];
-        setSaved(nextSaved);
-        localStorage.setItem('techmart-orders', JSON.stringify(nextSaved));
+        persistSavedEntry(refToken.ref, refToken.token);
         localStorage.removeItem('techmart-pending');
         setPending(null);
         setCart({});
         setCheckoutStep('details');
         setConfirmedOrder(apiErr.order);
+        setActiveOrder(apiErr.order);
         setPage('confirmation');
         setNotice({
           kind: 'error',
@@ -545,17 +748,44 @@ function App() {
     }
   };
 
+  const handleUnlockOrder = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const ref = accessRef.trim();
+    const tok = accessToken.trim();
+    if (!ref || !tok) {
+      setNotice({ kind: 'error', text: 'Enter both your Order Reference and Order Access Token.' });
+      return;
+    }
+    await run(async () => {
+      const unlocked = await api<Order>('/orders/access', 'POST', { ref, token: tok });
+      persistSavedEntry(unlocked.ref, unlocked.accessToken || tok);
+      setAccessRef('');
+      setAccessToken('');
+      setShowAccessForm(false);
+      setOrders((prev) => [unlocked, ...prev.filter((o) => o.ref !== unlocked.ref)]);
+      setActiveOrder(unlocked);
+      setSelectedOrderRef(unlocked.ref);
+      setNotice({ kind: 'success', text: `Order ${unlocked.ref} verified and added to your orders.` });
+      if (page === 'order-detail') {
+        setOrderDetailError(null);
+      } else {
+        openOrderDetail(unlocked);
+      }
+    });
+  };
+
   const retryCustomerBooking = async (ref: string) => {
     const entry = saved.find((s) => s.ref === ref);
-    if (!entry) return;
+    const headers: Record<string, string> = entry ? { 'X-Order-Token': entry.token } : {};
     await run(async () => {
       const updated = await api<Order>(
         `/orders/${encodeURIComponent(ref)}/retry-booking`,
         'POST',
         undefined,
-        { 'X-Order-Token': entry.token }
+        headers
       );
       setConfirmedOrder((prev) => (prev?.ref === ref ? updated : prev));
+      setActiveOrder((prev) => (prev?.ref === ref ? updated : prev));
       setOrders((prev) => prev.map((o) => (o.ref === ref ? updated : o)));
       setNotice({ kind: 'success', text: `SwiftDrop parcel booked: ${updated.tracking}` });
     });
@@ -563,46 +793,242 @@ function App() {
 
   const syncCustomerOrder = async (ref: string) => {
     const entry = saved.find((s) => s.ref === ref);
-    if (!entry) return;
+    const headers: Record<string, string> = entry ? { 'X-Order-Token': entry.token } : {};
     await run(async () => {
       const updated = await api<Order>(
         `/orders/${encodeURIComponent(ref)}/sync`,
         'POST',
         undefined,
-        { 'X-Order-Token': entry.token }
+        headers
       );
+      setActiveOrder((prev) => (prev?.ref === ref ? updated : prev));
       setOrders((prev) => prev.map((o) => (o.ref === ref ? updated : o)));
-      setNotice({ kind: 'info', text: `Synced latest status from SwiftDrop (${updated.deliveryStatus || updated.status}).` });
+      setNotice({
+        kind: 'info',
+        text: `Synced latest status from SwiftDrop (${updated.deliveryStatus || updated.status}).`,
+      });
     });
   };
 
-  return (
-    <>
-      <header>
-        <div className="header-inner">
-          <button className="brand" onClick={() => go('shop')}>
-            Tech<span>Mart.</span>
-          </button>
-          <nav aria-label="Main navigation">
-            <button className={page === 'shop' ? 'nav-active' : ''} onClick={() => go('shop')}>
-              Discover
-            </button>
-            <button className={page === 'orders' ? 'nav-active' : ''} onClick={() => go('orders')}>
-              Track orders
-            </button>
-            <button className={page === 'admin' ? 'nav-active' : ''} onClick={() => go('admin')}>
-              Merchant settings
-            </button>
-          </nav>
-          <button
-            className="primary cart-pill"
-            onClick={() => go('cart')}
-            aria-label={`Shopping cart with ${count} items`}
-          >
-            Cart · {count}
+  const renderDeliveryTimeline = (o: Order) => {
+    const currentStatus = o.deliveryStatus || o.status;
+    const activeIdx = TIMELINE_STEPS.indexOf(currentStatus as (typeof TIMELINE_STEPS)[number]);
+    const isDeliveryFailed = currentStatus === 'FAILED';
+    const isDelivered = currentStatus === 'DELIVERED';
+    const isBooked = o.deliveryBookingState === 'BOOKED';
+
+    return (
+      <>
+        <div className="steps" aria-label="Delivery progress">
+          {TIMELINE_STEPS.map((s, i) => {
+            const cls = !isBooked
+              ? ''
+              : i < activeIdx
+              ? 'done'
+              : i === activeIdx
+              ? isDelivered
+                ? 'done'
+                : 'step-current'
+              : '';
+            return (
+              <span key={s} className={cls}>
+                {isBooked && (i < activeIdx || (i === activeIdx && isDelivered)) ? '✓ ' : ''}
+                {s.replaceAll('_', ' ')}
+              </span>
+            );
+          })}
+          {isDeliveryFailed && <span className="step-failed">FAILED</span>}
+        </div>
+
+        {o.statusHistory && o.statusHistory.length > 0 && (
+          <div className="timeline-log">
+            {o.statusHistory.map((h, idx) => (
+              <div className="timeline-entry" key={`${h.status}-${h.occurredAt}-${idx}`}>
+                <strong>{h.status.replaceAll('_', ' ')}</strong>
+                <span>
+                  {fmtDate(h.occurredAt)} · {h.source}
+                  {h.actorRole ? ` (${h.actorRole})` : ''}
+                  {h.failureReason ? ` — ${h.failureReason}` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </>
+    );
+  };
+
+  const renderOrderAccessCard = () => (
+    <div className="access-card">
+      <h3>Access an existing order</h3>
+      <p className="muted" style={{ marginTop: 0, fontSize: '13.5px' }}>
+        On a new browser or device? Enter your Order Reference and Order Access Token to securely
+        verify ownership and view live tracking.
+      </p>
+      <form onSubmit={handleUnlockOrder}>
+        <div className="access-form-row">
+          <label>
+            Order Reference
+            <input
+              value={accessRef}
+              onChange={(e) => setAccessRef(e.target.value)}
+              placeholder="TM-..."
+              required
+            />
+          </label>
+          <label>
+            Order Access Token
+            <input
+              value={accessToken}
+              onChange={(e) => setAccessToken(e.target.value)}
+              placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+              required
+            />
+          </label>
+          <button type="submit" className="primary" disabled={busy}>
+            {busy ? 'Verifying…' : 'Verify & Open Order'}
           </button>
         </div>
-      </header>
+      </form>
+    </div>
+  );
+
+  const isAdminView = page === 'admin';
+
+  return (
+    <>
+      {isAdminView ? (
+        <header className="admin-header">
+          <div className="header-inner">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <button className="brand" onClick={() => go('shop')}>
+                Tech<span>Mart.</span>
+              </button>
+              <span className="admin-badge">Merchant Admin Portal</span>
+            </div>
+            <div className="header-actions">
+              <button type="button" className="ghost" onClick={() => go('shop')}>
+                View Storefront
+              </button>
+              {auth && (
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => {
+                    void api('/admin/logout', 'POST', undefined, authHeaders).catch(() => {});
+                    setAuth('');
+                    try {
+                      sessionStorage.removeItem('techmart-admin-token');
+                    } catch {
+                      // ignore
+                    }
+                    setSettingsData(null);
+                    setAdminStats(null);
+                    setApiKey('');
+                    setSecret('');
+                    setEvents([]);
+                    setAdminOrders([]);
+                    setAdminSelectedOrder(null);
+                  }}
+                >
+                  Sign out
+                </button>
+              )}
+            </div>
+          </div>
+        </header>
+      ) : (
+        <header>
+          <div className="header-inner">
+            <button className="brand" onClick={() => go('shop')}>
+              Tech<span>Mart.</span>
+            </button>
+            <nav aria-label="Main navigation">
+              <button
+                className={page === 'shop' && category === 'All' ? 'nav-active' : ''}
+                onClick={() => {
+                  setCategory('All');
+                  go('shop');
+                }}
+              >
+                Shop
+              </button>
+              <div className="nav-dropdown-wrap" ref={catDropdownRef}>
+                <button
+                  type="button"
+                  className={page === 'shop' && category !== 'All' ? 'nav-active' : ''}
+                  aria-expanded={catMenuOpen}
+                  onClick={() => setCatMenuOpen((o) => !o)}
+                >
+                  Categories ▾
+                </button>
+                {catMenuOpen && (
+                  <div className="nav-dropdown" role="menu">
+                    {categories.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setCatMenuOpen(false);
+                          openCategory(c);
+                        }}
+                      >
+                        {c}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <button
+                className={page === 'orders' || page === 'order-detail' ? 'nav-active' : ''}
+                onClick={() => go('orders')}
+              >
+                My Orders
+              </button>
+            </nav>
+            <div className="header-actions">
+              <form
+                className="header-search"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (page !== 'shop') go('shop');
+                  setTimeout(() => {
+                    document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
+                  }, 60);
+                }}
+              >
+                <input
+                  type="search"
+                  placeholder="Search gear…"
+                  value={search}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    if (page !== 'shop' && e.target.value.trim()) {
+                      go('shop');
+                    }
+                  }}
+                  aria-label="Quick search catalog"
+                />
+              </form>
+              <button
+                type="button"
+                className="account-btn"
+                onClick={() => go('orders', { openAccess: true })}
+              >
+                Order Access
+              </button>
+              <button
+                className="primary cart-pill"
+                onClick={() => go('cart')}
+                aria-label={`Shopping cart with ${count} items`}
+              >
+                Cart · {count}
+              </button>
+            </div>
+          </div>
+        </header>
+      )}
 
       <main>
         {notice && (
@@ -642,7 +1068,7 @@ function App() {
                     Explore collection ↗
                   </button>
                   <button className="ghost" onClick={() => go('orders')}>
-                    Track parcel
+                    My Orders
                   </button>
                 </div>
                 <div className="delivery">✦ Delivery powered by SwiftDrop · Cash on Delivery</div>
@@ -1261,7 +1687,9 @@ function App() {
               </div>
               <div>
                 <span>Delivery Status</span>
-                <span className="status">{confirmedOrder.deliveryStatus || confirmedOrder.status}</span>
+                <span className="status">
+                  {confirmedOrder.deliveryStatus || confirmedOrder.status}
+                </span>
               </div>
               <div>
                 <span>Payment Status</span>
@@ -1294,6 +1722,16 @@ function App() {
                 </strong>
               </div>
             </div>
+
+            {confirmedOrder.accessToken && (
+              <div className="token-box">
+                <small>
+                  Save your Order Access Token to view or track this order from any device:
+                </small>
+                <code>{confirmedOrder.accessToken}</code>
+              </div>
+            )}
+
             <div className="checkout-actions">
               {confirmedOrder.deliveryBookingState !== 'BOOKED' && (
                 <button
@@ -1308,9 +1746,12 @@ function App() {
               <button
                 type="button"
                 className={confirmedOrder.deliveryBookingState === 'BOOKED' ? 'primary' : ''}
-                onClick={() => go('orders')}
+                onClick={() => openOrderDetail(confirmedOrder)}
               >
                 Track Order
+              </button>
+              <button type="button" onClick={() => go('orders')}>
+                My Orders
               </button>
               <button type="button" onClick={() => go('shop')}>
                 Continue Shopping
@@ -1323,22 +1764,34 @@ function App() {
           <section className="panel">
             <div className="panel-head">
               <div>
-                <h2>Track your orders</h2>
-                <p className="muted">
-                  Live SwiftDrop delivery updates · Auto-refreshes every 10 seconds while visible.
+                <h2>My Orders</h2>
+                <p className="muted" style={{ margin: 0 }}>
+                  Your authorized TechMart orders and live SwiftDrop delivery updates.
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={busy || ordersLoading}
-                onClick={() => void run(() => refreshOrders(true))}
-              >
-                {busy || ordersLoading ? 'Refreshing…' : 'Refresh'}
-              </button>
+              <div className="orders-toolbar">
+                <button
+                  type="button"
+                  onClick={() => setShowAccessForm((v) => !v)}
+                >
+                  {showAccessForm ? 'Hide Order Access' : 'Access Another Order'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || ordersLoading}
+                  onClick={() => void run(() => refreshOrders(true))}
+                >
+                  {busy || ordersLoading ? 'Refreshing…' : 'Refresh'}
+                </button>
+              </div>
             </div>
+
+            {(showAccessForm || (!ordersLoading && !orders.length && !ordersError)) &&
+              renderOrderAccessCard()}
+
             {ordersLoading && !orders.length ? (
               <div className="empty-state">
-                <p>Loading your order tracking updates…</p>
+                <p>Loading your orders…</p>
               </div>
             ) : ordersError && !orders.length ? (
               <div className="empty-state">
@@ -1354,7 +1807,11 @@ function App() {
               </div>
             ) : !orders.length ? (
               <div className="empty-state">
-                <p>No orders available on this browser yet.</p>
+                <h3>No orders found in this session</h3>
+                <p>
+                  Place a new order or enter your Order Reference and Access Token above to link an
+                  existing order.
+                </p>
                 <button type="button" className="primary" onClick={() => go('shop')}>
                   Start shopping
                 </button>
@@ -1362,21 +1819,22 @@ function App() {
             ) : (
               orders.map((o) => {
                 const currentStatus = o.deliveryStatus || o.status;
-                const activeIdx = TIMELINE_STEPS.indexOf(
-                  currentStatus as (typeof TIMELINE_STEPS)[number]
-                );
                 const isBookingFailed = o.deliveryBookingState === 'FAILED';
                 const isDeliveryFailed = currentStatus === 'FAILED';
                 const isDelivered = currentStatus === 'DELIVERED';
+                const orderTotal = o.fee == null ? o.total : o.total + o.fee;
                 return (
-                  <article key={o.ref}>
+                  <article className="order-list-card" key={o.ref}>
                     <div className="order-card-head">
                       <div>
                         <small>
-                          Order <strong>{o.ref}</strong> · Provider:{' '}
-                          <strong>{o.deliveryProvider || 'SwiftDrop'}</strong>
+                          Order <strong>{o.ref}</strong> · Placed {fmtDate(o.createdAt)}
                         </small>
-                        <h3>{o.tracking || 'Awaiting SwiftDrop tracking reference'}</h3>
+                        <h3>
+                          {o.tracking
+                            ? `Tracking: ${o.tracking}`
+                            : 'Awaiting SwiftDrop tracking reference'}
+                        </h3>
                       </div>
                       <div className="order-badges">
                         <span
@@ -1404,31 +1862,36 @@ function App() {
                       </div>
                     </div>
 
+                    {o.items && o.items.length > 0 && (
+                      <div className="order-items-preview">
+                        {o.items.map((item) => (
+                          <div className="order-item-chip" key={item.id}>
+                            {item.image && <img src={item.image} alt={item.name} />}
+                            <span>
+                              {item.qty}× {item.name}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
                     <div className="order-summary-grid">
                       <div className="order-summary-cell">
-                        <span>Order / Payment</span>
-                        <strong>
-                          {o.orderStatus || 'PLACED'} · {formatPaymentStatus(o.paymentStatus)}
-                        </strong>
+                        <span>Order Status</span>
+                        <strong>{o.orderStatus || 'PLACED'}</strong>
+                      </div>
+                      <div className="order-summary-cell">
+                        <span>Payment Status</span>
+                        <strong>{formatPaymentStatus(o.paymentStatus)}</strong>
                       </div>
                       <div className="order-summary-cell">
                         <span>Order Total</span>
-                        <strong>
-                          {o.fee == null ? money(o.total) : money(o.total + o.fee)}
-                        </strong>
+                        <strong>{money(orderTotal)}</strong>
                         <small>
                           {o.fee == null
                             ? 'Delivery fee pending'
                             : `Incl. ${money(o.fee)} delivery`}
                         </small>
-                      </div>
-                      <div className="order-summary-cell">
-                        <span>Recipient & ETA</span>
-                        <strong>
-                          {o.recipientName || 'Customer'}
-                          {o.recipientCity ? ` (${o.recipientCity})` : ''}
-                        </strong>
-                        <small>{o.days != null ? `${o.days} day(s) ETA` : 'ETA pending'}</small>
                       </div>
                       <div className="order-summary-cell">
                         <span>Last Updated</span>
@@ -1437,73 +1900,27 @@ function App() {
                     </div>
 
                     {o.deliveryError && (
-                      <p className="notice notice-error">
-                        Delivery issue: {o.deliveryError}
-                      </p>
-                    )}
-
-                    {o.items && o.items.length > 0 && (
-                      <div className="order-items-mini">
-                        {o.items.map((item) => (
-                          <span key={item.id}>
-                            {item.qty}× {item.name}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="steps" aria-label="Delivery progress">
-                      {TIMELINE_STEPS.map((s, i) => {
-                        const cls =
-                          i < activeIdx
-                            ? 'done'
-                            : i === activeIdx
-                            ? isDelivered
-                              ? 'done'
-                              : 'step-current'
-                            : '';
-                        return (
-                          <span key={s} className={cls}>
-                            {i < activeIdx || (i === activeIdx && isDelivered) ? '✓ ' : ''}
-                            {s.replaceAll('_', ' ')}
-                          </span>
-                        );
-                      })}
-                      {isDeliveryFailed && <span className="step-failed">FAILED</span>}
-                    </div>
-
-                    {o.statusHistory && o.statusHistory.length > 0 && (
-                      <div className="timeline-log">
-                        {o.statusHistory.map((h, idx) => (
-                          <div className="timeline-entry" key={`${h.status}-${h.occurredAt}-${idx}`}>
-                            <strong>{h.status.replaceAll('_', ' ')}</strong>
-                            <span>
-                              {fmtDate(h.occurredAt)} · {h.source}
-                              {h.actorRole ? ` (${h.actorRole})` : ''}
-                              {h.failureReason ? ` — ${h.failureReason}` : ''}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
+                      <p className="notice notice-error">Delivery issue: {o.deliveryError}</p>
                     )}
 
                     <div className="order-actions">
-                      {o.deliveryBookingState !== 'BOOKED' ? (
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => openOrderDetail(o)}
+                      >
+                        View Order Details
+                      </button>
+                      <button type="button" onClick={() => openOrderDetail(o)}>
+                        Track Order
+                      </button>
+                      {o.deliveryBookingState !== 'BOOKED' && (
                         <button
                           type="button"
-                          className="primary"
                           disabled={busy}
                           onClick={() => void retryCustomerBooking(o.ref)}
                         >
                           Retry Delivery Booking
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void syncCustomerOrder(o.ref)}
-                        >
-                          Sync with SwiftDrop
                         </button>
                       )}
                     </div>
@@ -1514,9 +1931,236 @@ function App() {
           </section>
         )}
 
+        {page === 'order-detail' && (
+          <section className="panel">
+            <div className="panel-head">
+              <button type="button" className="back-link" style={{ marginBottom: 0 }} onClick={() => go('orders')}>
+                ← Back to My Orders
+              </button>
+              {activeOrder && (
+                <div className="orders-toolbar">
+                  <button
+                    type="button"
+                    disabled={busy || orderDetailLoading}
+                    onClick={() =>
+                      selectedOrderRef && void run(() => loadOrderDetail(selectedOrderRef, true))
+                    }
+                  >
+                    {busy || orderDetailLoading ? 'Refreshing…' : 'Refresh'}
+                  </button>
+                  {activeOrder.deliveryBookingState !== 'BOOKED' ? (
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={busy}
+                      onClick={() => void retryCustomerBooking(activeOrder.ref)}
+                    >
+                      Retry Delivery Booking
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={busy}
+                      onClick={() => void syncCustomerOrder(activeOrder.ref)}
+                    >
+                      Sync with SwiftDrop
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {orderDetailLoading && !activeOrder ? (
+              <div className="empty-state">
+                <p>Loading order details and SwiftDrop tracking…</p>
+              </div>
+            ) : orderDetailError && !activeOrder ? (
+              <>
+                <div className="notice notice-error">{orderDetailError}</div>
+                {renderOrderAccessCard()}
+              </>
+            ) : activeOrder ? (
+              <>
+                <div className="order-card-head">
+                  <div>
+                    <span className="eyebrow">ORDER DETAILS & LIVE TRACKING</span>
+                    <h2>{activeOrder.ref}</h2>
+                    <small>
+                      Placed {fmtDate(activeOrder.createdAt)} · Delivery Partner:{' '}
+                      <strong>{activeOrder.deliveryProvider || 'SwiftDrop'}</strong>
+                    </small>
+                  </div>
+                  <div className="order-badges">
+                    <span
+                      className={`badge ${
+                        activeOrder.deliveryBookingState === 'BOOKED'
+                          ? 'badge-ok'
+                          : activeOrder.deliveryBookingState === 'FAILED'
+                          ? 'badge-err'
+                          : 'badge-warn'
+                      }`}
+                    >
+                      Booking: {activeOrder.deliveryBookingState || 'PENDING'}
+                    </span>
+                    <span
+                      className={`status ${
+                        (activeOrder.deliveryStatus || activeOrder.status) === 'FAILED'
+                          ? 'status-failed'
+                          : (activeOrder.deliveryStatus || activeOrder.status) === 'DELIVERED'
+                          ? 'status-delivered'
+                          : ''
+                      }`}
+                    >
+                      {(activeOrder.deliveryStatus || activeOrder.status).replaceAll('_', ' ')}
+                    </span>
+                  </div>
+                </div>
+
+                {activeOrder.deliveryError && (
+                  <p className="notice notice-error">Delivery issue: {activeOrder.deliveryError}</p>
+                )}
+
+                <div className="detail-card" style={{ marginTop: '14px' }}>
+                  <h3>
+                    SwiftDrop Tracking:{' '}
+                    <code>{activeOrder.tracking || 'Not assigned yet'}</code>
+                  </h3>
+                  <small className="muted">
+                    Last synchronized: {fmtDate(activeOrder.lastSyncedAt)} · Last webhook:{' '}
+                    {fmtDate(activeOrder.lastWebhookAt)}
+                  </small>
+                  {renderDeliveryTimeline(activeOrder)}
+                </div>
+
+                <div className="order-detail-grid">
+                  <div className="detail-card">
+                    <h3>Purchased Items</h3>
+                    {activeOrder.items && activeOrder.items.length > 0 ? (
+                      activeOrder.items.map((item) => (
+                        <div className="review-item" key={item.id}>
+                          {item.image && <img src={item.image} alt={item.name} />}
+                          <div>
+                            <strong>{item.name}</strong>
+                            <small>
+                              Qty {item.qty} × {money(item.price)}
+                            </small>
+                          </div>
+                          <strong>{money(item.lineTotal)}</strong>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="muted">No line items recorded.</p>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'grid', gap: '16px', alignContent: 'start' }}>
+                    <div className="detail-card">
+                      <h3>Delivery Address</h3>
+                      <div className="kv-list">
+                        <div>
+                          <span>Recipient</span>
+                          <strong>{activeOrder.recipientName || '—'}</strong>
+                        </div>
+                        <div>
+                          <span>Phone</span>
+                          <strong>{activeOrder.recipientPhone || '—'}</strong>
+                        </div>
+                        <div>
+                          <span>Address</span>
+                          <strong>{activeOrder.recipientAddress || '—'}</strong>
+                        </div>
+                        <div>
+                          <span>City</span>
+                          <strong>{activeOrder.recipientCity || '—'}</strong>
+                        </div>
+                        <div>
+                          <span>Service</span>
+                          <strong>
+                            {activeOrder.isExpress ? 'Express' : 'Standard'} ·{' '}
+                            {activeOrder.destinationType === 'SAME_CITY'
+                              ? 'Same city'
+                              : 'Other district'}
+                          </strong>
+                        </div>
+                        {activeOrder.notes && (
+                          <div>
+                            <span>Notes</span>
+                            <strong>{activeOrder.notes}</strong>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="detail-card">
+                      <h3>Order Summary</h3>
+                      <div className="kv-list">
+                        <div>
+                          <span>Order Status</span>
+                          <strong>{activeOrder.orderStatus || 'PLACED'}</strong>
+                        </div>
+                        <div>
+                          <span>Payment</span>
+                          <strong>{formatPaymentStatus(activeOrder.paymentStatus)}</strong>
+                        </div>
+                        <div>
+                          <span>Products Subtotal</span>
+                          <strong>{money(activeOrder.total)}</strong>
+                        </div>
+                        <div>
+                          <span>SwiftDrop Delivery Fee</span>
+                          <strong>
+                            {activeOrder.fee == null ? 'Pending' : money(activeOrder.fee)}
+                          </strong>
+                        </div>
+                        <div>
+                          <span>Total Cash on Delivery</span>
+                          <strong>
+                            {activeOrder.fee == null
+                              ? `${money(activeOrder.total)} + fee`
+                              : money(activeOrder.total + activeOrder.fee)}
+                          </strong>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {activeOrder.accessToken && (
+                  <div className="token-box">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <small>
+                        Cross-device Order Access Token (keep private):
+                      </small>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const shareUrl = `${window.location.origin}/?order=${encodeURIComponent(activeOrder.ref)}&token=${encodeURIComponent(activeOrder.accessToken || '')}`;
+                          void navigator.clipboard
+                            ?.writeText(shareUrl)
+                            .then(() =>
+                              setNotice({
+                                kind: 'success',
+                                text: 'Private tracking link copied to clipboard.',
+                              })
+                            )
+                            .catch(() => {});
+                        }}
+                      >
+                        Copy Tracking Link
+                      </button>
+                    </div>
+                    <code>{activeOrder.accessToken}</code>
+                  </div>
+                )}
+              </>
+            ) : null}
+          </section>
+        )}
+
         {page === 'admin' && (
           <section className="panel">
-            <h2>Merchant settings</h2>
+            <h2>Merchant settings & operations</h2>
             {!auth ? (
               <form
                 onSubmit={(e) => {
@@ -1794,28 +2438,9 @@ function App() {
                   >
                     Refresh history
                   </button>
-                  <button
-                    onClick={() => {
-                      void api('/admin/logout', 'POST', undefined, authHeaders).catch(() => {});
-                      setAuth('');
-                      try {
-                        sessionStorage.removeItem('techmart-admin-token');
-                      } catch {
-                        // ignore
-                      }
-                      setSettingsData(null);
-                      setAdminStats(null);
-                      setApiKey('');
-                      setSecret('');
-                      setEvents([]);
-                      setAdminOrders([]);
-                    }}
-                  >
-                    Sign out
-                  </button>
                 </div>
 
-                <h3>Webhook history ({events.length})</h3>
+                <h3 className="admin-section-divider">Webhook history ({events.length})</h3>
                 {events.length === 0 ? (
                   <p className="muted">No webhook events recorded yet.</p>
                 ) : (
@@ -1831,7 +2456,38 @@ function App() {
                   ))
                 )}
 
-                <h3>Merchant orders ({adminOrders.length})</h3>
+                <h3 className="admin-section-divider">Merchant orders ({adminOrders.length})</h3>
+                {adminSelectedOrder && (
+                  <div className="admin-detail-drawer">
+                    <div className="order-card-head">
+                      <div>
+                        <strong>Order Detail: {adminSelectedOrder.ref}</strong>
+                        <div>
+                          <small className="muted">
+                            Recipient: {adminSelectedOrder.recipientName || '—'} ·{' '}
+                            {adminSelectedOrder.recipientPhone || '—'} ·{' '}
+                            {adminSelectedOrder.recipientAddress || ''}{' '}
+                            {adminSelectedOrder.recipientCity || ''}
+                          </small>
+                        </div>
+                      </div>
+                      <button type="button" onClick={() => setAdminSelectedOrder(null)}>
+                        Close
+                      </button>
+                    </div>
+                    {adminSelectedOrder.items && adminSelectedOrder.items.length > 0 && (
+                      <div className="order-items-mini">
+                        {adminSelectedOrder.items.map((it) => (
+                          <span key={it.id}>
+                            {it.qty}× {it.name} ({money(it.lineTotal)})
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {renderDeliveryTimeline(adminSelectedOrder)}
+                  </div>
+                )}
+
                 {adminOrders.length === 0 ? (
                   <p className="muted">No orders recorded yet.</p>
                 ) : (
@@ -1863,6 +2519,23 @@ function App() {
                         </div>
                       </div>
                       <div className="card-actions">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void run(async () => {
+                              const detail = await api<AdminOrderRow>(
+                                `/admin/orders/${encodeURIComponent(o.ref)}`,
+                                'GET',
+                                undefined,
+                                authHeaders
+                              );
+                              setAdminSelectedOrder(detail);
+                            })
+                          }
+                        >
+                          Details
+                        </button>
                         {o.deliveryBookingState !== 'BOOKED' ? (
                           <button
                             type="button"
@@ -1962,12 +2635,12 @@ function App() {
               </li>
               <li>
                 <button type="button" onClick={() => go('orders')}>
-                  Track Orders
+                  My Orders
                 </button>
               </li>
               <li>
-                <button type="button" onClick={() => go('admin')}>
-                  Merchant Settings
+                <button type="button" onClick={() => go('orders', { openAccess: true })}>
+                  Order Access
                 </button>
               </li>
               <li>
@@ -1999,7 +2672,22 @@ function App() {
 
         <div className="footer-bottom">
           <span>© {new Date().getFullYear()} TechMart. All rights reserved.</span>
-          <span>Delivery powered by SwiftDrop</span>
+          <span style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
+            <span>Delivery powered by SwiftDrop</span>
+            <button
+              type="button"
+              style={{
+                background: 'transparent',
+                border: 0,
+                padding: 0,
+                color: '#64748b',
+                fontSize: '12.5px',
+              }}
+              onClick={() => go('admin')}
+            >
+              Admin Portal
+            </button>
+          </span>
         </div>
       </footer>
     </>

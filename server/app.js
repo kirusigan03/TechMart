@@ -198,6 +198,108 @@ function publicOrder(row) {
   };
 }
 
+function getCustomerSessionSigningKey() {
+  const raw =
+    process.env.SETTINGS_ENCRYPTION_KEY ||
+    process.env.ADMIN_PASSWORD ||
+    'techmart-dev-session-key-change-me';
+  return crypto.createHash('sha256').update(`customer-session:${raw}`, 'utf8').digest();
+}
+
+function parseCookies(req) {
+  const header = req.get('cookie') || '';
+  const out = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
+function verifySignedCustomerSessionId(raw) {
+  if (typeof raw !== 'string' || !raw.includes('.')) return null;
+  const dot = raw.lastIndexOf('.');
+  const sid = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  if (!/^[a-f0-9-]{16,64}$/i.test(sid) || !/^[a-f0-9]{64}$/i.test(sig)) {
+    return null;
+  }
+  const expected = crypto
+    .createHmac('sha256', getCustomerSessionSigningKey())
+    .update(sid)
+    .digest('hex');
+  return timingSafeEqual(sig, expected) ? sid : null;
+}
+
+function setCustomerSessionCookie(res, sid) {
+  const sig = crypto
+    .createHmac('sha256', getCustomerSessionSigningKey())
+    .update(sid)
+    .digest('hex');
+  const value = encodeURIComponent(`${sid}.${sig}`);
+  const isSecure = Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
+  const parts = [
+    `tm_customer_session=${value}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=2592000',
+  ];
+  if (isSecure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+async function ensureCustomerSession(req, res) {
+  const cookies = parseCookies(req);
+  let sid = verifySignedCustomerSessionId(cookies.tm_customer_session);
+  if (sid) {
+    await query(
+      `INSERT INTO customer_sessions (id, last_seen_at)
+       VALUES ($1, NOW())
+       ON CONFLICT (id) DO UPDATE SET last_seen_at = NOW()`,
+      [sid]
+    );
+    return sid;
+  }
+  sid = crypto.randomUUID();
+  await query('INSERT INTO customer_sessions (id) VALUES ($1)', [sid]);
+  setCustomerSessionCookie(res, sid);
+  return sid;
+}
+
+async function linkOrderToCustomerSession(sid, orderId) {
+  await query(
+    `INSERT INTO customer_session_orders (session_id, order_id)
+     VALUES ($1, $2)
+     ON CONFLICT (session_id, order_id) DO NOTHING`,
+    [sid, orderId]
+  );
+}
+
+async function isOrderOwnedByCustomer(req, orderRow) {
+  const headerToken = req.get('X-Order-Token');
+  if (headerToken !== undefined) {
+    return timingSafeEqual(orderRow.token, headerToken);
+  }
+  const cookies = parseCookies(req);
+  const sid = verifySignedCustomerSessionId(cookies.tm_customer_session);
+  if (!sid) return false;
+  const { rows } = await query(
+    'SELECT 1 FROM customer_session_orders WHERE session_id = $1 AND order_id = $2',
+    [sid, orderRow.id]
+  );
+  return rows.length > 0;
+}
+
 async function adminAuth(req, res, next) {
   try {
     const token = req.get('authorization')?.replace(/^Bearer /, '');
@@ -898,6 +1000,22 @@ app.get('/api/admin/orders', adminAuth, async (_req, res, next) => {
   }
 });
 
+app.get('/api/admin/orders/:ref', adminAuth, async (req, res, next) => {
+  try {
+    const { rows } = await query('SELECT * FROM orders WHERE ref = $1', [req.params.ref]);
+    if (rows.length === 0) {
+      return fail(res, 404, 'Order not found');
+    }
+    const detail = await buildDetailedOrderResponse(rows[0]);
+    return res.json({
+      ...detail,
+      remote_id: rows[0].remote_id,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 async function persistBookingFailure(ref, errorMessage) {
   const safeError = String(errorMessage || 'Delivery booking failed').slice(0, 500);
   const { rows } = await query(
@@ -1394,14 +1512,24 @@ app.post('/api/orders', async (req, res, next) => {
         );
       }
 
-      return { created: true };
+      return { created: true, orderId };
     });
 
     if (existing.conflict) {
       return fail(res, 409, 'Order reference conflict');
     }
+
+    const orderIdToLink =
+      existing.orderId || existing.completed?.id || existing.existingPending?.id;
+    if (orderIdToLink) {
+      const sid = await ensureCustomerSession(req, res).catch(() => null);
+      if (sid) {
+        await linkOrderToCustomerSession(sid, orderIdToLink).catch(() => {});
+      }
+    }
+
     if (existing.completed) {
-      return res.json(await buildDetailedOrderResponse(existing.completed));
+      return res.json(await buildDetailedOrderResponse(existing.completed, { includeAccessToken: true }));
     }
 
     try {
@@ -1414,18 +1542,22 @@ app.post('/api/orders', async (req, res, next) => {
         return res.status(result.httpStatus).json({
           message: result.message,
           details: result.details,
-          order: result.order ? await buildDetailedOrderResponse(result.order) : null,
+          order: result.order
+            ? await buildDetailedOrderResponse(result.order, { includeAccessToken: true })
+            : null,
           retryable: true,
         });
       }
       return res
         .status(result.httpStatus)
-        .json(await buildDetailedOrderResponse(result.order));
+        .json(await buildDetailedOrderResponse(result.order, { includeAccessToken: true }));
     } catch (err) {
       const failedOrder = await persistBookingFailure(ref, err.message).catch(() => null);
       return fail(res, err.status || 502, err.message, {
         details: err.details,
-        order: failedOrder ? await buildDetailedOrderResponse(failedOrder) : null,
+        order: failedOrder
+          ? await buildDetailedOrderResponse(failedOrder, { includeAccessToken: true })
+          : null,
         retryable: true,
       });
     }
@@ -1434,7 +1566,31 @@ app.post('/api/orders', async (req, res, next) => {
   }
 });
 
-async function buildDetailedOrderResponse(orderRow) {
+async function applyPendingWebhooksIfNeeded(orderRow) {
+  if (!orderRow.remote_id && !orderRow.tracking) return orderRow;
+  const pendingCheck = await query(
+    `SELECT 1 FROM webhook_events
+     WHERE applied = FALSE AND is_test = FALSE
+       AND (remote_id = $1 OR ($2::text IS NOT NULL AND tracking_ref = $2))
+     LIMIT 1`,
+    [orderRow.remote_id, orderRow.tracking]
+  );
+  if (pendingCheck.rows.length === 0) return orderRow;
+  return withTransaction(async (client) => {
+    const { rows: locked } = await client.query(
+      'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
+      [orderRow.id]
+    );
+    const current = locked[0];
+    await applyPendingWebhookEvents(client, current);
+    const { rows: updated } = await client.query('SELECT * FROM orders WHERE id = $1', [
+      orderRow.id,
+    ]);
+    return updated[0];
+  });
+}
+
+async function buildDetailedOrderResponse(orderRow, opts = {}) {
   const [itemsRes, historyRes] = await Promise.all([
     query(
       `SELECT oi.product_id, oi.product_name, oi.unit_price, oi.unit_weight, oi.quantity, oi.line_total, p.image
@@ -1456,10 +1612,13 @@ async function buildDetailedOrderResponse(orderRow) {
   return {
     ...publicOrder(orderRow),
     recipientName: orderRow.recipient_name,
+    recipientPhone: orderRow.recipient_phone,
+    recipientAddress: orderRow.recipient_address,
     recipientCity: orderRow.recipient_city,
     destinationType: orderRow.destination_type,
     isExpress: Boolean(orderRow.is_express),
     weightKg: Number(orderRow.weight_kg),
+    ...(opts.includeAccessToken ? { accessToken: orderRow.token } : {}),
     items: itemsRes.rows.map((item) => ({
       id: item.product_id,
       name: item.product_name,
@@ -1479,37 +1638,92 @@ async function buildDetailedOrderResponse(orderRow) {
   };
 }
 
+app.get('/api/customer/orders', async (req, res, next) => {
+  try {
+    const cookies = parseCookies(req);
+    const sid = verifySignedCustomerSessionId(cookies.tm_customer_session);
+    if (!sid) {
+      return res.json({ orders: [], hasSession: false });
+    }
+    const { rows } = await query(
+      `SELECT o.*
+       FROM orders o
+       INNER JOIN customer_session_orders cso ON cso.order_id = o.id
+       WHERE cso.session_id = $1
+       ORDER BY o.created_at DESC, o.id DESC
+       LIMIT 50`,
+      [sid]
+    );
+    const orders = [];
+    for (const row of rows) {
+      const updated = await applyPendingWebhooksIfNeeded(row);
+      orders.push(await buildDetailedOrderResponse(updated, { includeAccessToken: true }));
+    }
+    return res.json({ orders, hasSession: true });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.post('/api/customer/orders/sync-tokens', async (req, res, next) => {
+  try {
+    const entries = Array.isArray(req.body?.entries) ? req.body.entries.slice(0, 50) : [];
+    const validPairs = entries.filter(
+      (e) =>
+        e &&
+        typeof e.ref === 'string' &&
+        typeof e.token === 'string' &&
+        e.ref.trim() &&
+        e.token.trim()
+    );
+    if (validPairs.length === 0) {
+      return res.json({ linked: 0 });
+    }
+    const sid = await ensureCustomerSession(req, res);
+    let linked = 0;
+    for (const pair of validPairs) {
+      const { rows } = await query('SELECT id, token FROM orders WHERE ref = $1', [
+        pair.ref.trim(),
+      ]);
+      if (rows.length > 0 && timingSafeEqual(rows[0].token, pair.token.trim())) {
+        await linkOrderToCustomerSession(sid, rows[0].id);
+        linked++;
+      }
+    }
+    return res.json({ linked });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.post('/api/orders/access', async (req, res, next) => {
+  try {
+    const ref = typeof req.body?.ref === 'string' ? req.body.ref.trim() : '';
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    if (!ref || !token) {
+      return fail(res, 400, 'Order reference and access token are required');
+    }
+    const { rows } = await query('SELECT * FROM orders WHERE ref = $1', [ref]);
+    if (rows.length === 0 || !timingSafeEqual(rows[0].token, token)) {
+      return fail(res, 404, 'Invalid order reference or access token');
+    }
+    const sid = await ensureCustomerSession(req, res);
+    await linkOrderToCustomerSession(sid, rows[0].id);
+    const updated = await applyPendingWebhooksIfNeeded(rows[0]);
+    return res.json(await buildDetailedOrderResponse(updated, { includeAccessToken: true }));
+  } catch (err) {
+    return next(err);
+  }
+});
+
 app.get('/api/orders/:ref', async (req, res, next) => {
   try {
     const { rows } = await query('SELECT * FROM orders WHERE ref = $1', [req.params.ref]);
-    if (rows.length === 0 || !timingSafeEqual(rows[0].token, req.get('X-Order-Token'))) {
+    if (rows.length === 0 || !(await isOrderOwnedByCustomer(req, rows[0]))) {
       return fail(res, 404, 'Order not found');
     }
-    let orderRow = rows[0];
-    if (orderRow.remote_id || orderRow.tracking) {
-      const pendingCheck = await query(
-        `SELECT 1 FROM webhook_events
-         WHERE applied = FALSE AND is_test = FALSE
-           AND (remote_id = $1 OR ($2::text IS NOT NULL AND tracking_ref = $2))
-         LIMIT 1`,
-        [orderRow.remote_id, orderRow.tracking]
-      );
-      if (pendingCheck.rows.length > 0) {
-        orderRow = await withTransaction(async (client) => {
-          const { rows: locked } = await client.query(
-            'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
-            [orderRow.id]
-          );
-          const current = locked[0];
-          await applyPendingWebhookEvents(client, current);
-          const { rows: updated } = await client.query('SELECT * FROM orders WHERE id = $1', [
-            orderRow.id,
-          ]);
-          return updated[0];
-        });
-      }
-    }
-    return res.json(await buildDetailedOrderResponse(orderRow));
+    const orderRow = await applyPendingWebhooksIfNeeded(rows[0]);
+    return res.json(await buildDetailedOrderResponse(orderRow, { includeAccessToken: true }));
   } catch (err) {
     return next(err);
   }
@@ -1518,12 +1732,12 @@ app.get('/api/orders/:ref', async (req, res, next) => {
 app.post('/api/orders/:ref/retry-booking', async (req, res, next) => {
   try {
     const { rows } = await query('SELECT * FROM orders WHERE ref = $1', [req.params.ref]);
-    if (rows.length === 0 || !timingSafeEqual(rows[0].token, req.get('X-Order-Token'))) {
+    if (rows.length === 0 || !(await isOrderOwnedByCustomer(req, rows[0]))) {
       return fail(res, 404, 'Order not found');
     }
     const orderRow = rows[0];
     if (orderRow.remote_id) {
-      return res.json(await buildDetailedOrderResponse(orderRow));
+      return res.json(await buildDetailedOrderResponse(orderRow, { includeAccessToken: true }));
     }
     const bodyObj = JSON.parse(orderRow.body);
     try {
@@ -1532,17 +1746,21 @@ app.post('/api/orders/:ref/retry-booking', async (req, res, next) => {
         return res.status(result.httpStatus).json({
           message: result.message,
           details: result.details,
-          order: result.order ? await buildDetailedOrderResponse(result.order) : null,
+          order: result.order
+            ? await buildDetailedOrderResponse(result.order, { includeAccessToken: true })
+            : null,
         });
       }
       return res
         .status(result.httpStatus)
-        .json(await buildDetailedOrderResponse(result.order));
+        .json(await buildDetailedOrderResponse(result.order, { includeAccessToken: true }));
     } catch (err) {
       const failedOrder = await persistBookingFailure(orderRow.ref, err.message).catch(() => null);
       return fail(res, err.status || 502, err.message, {
         details: err.details,
-        order: failedOrder ? await buildDetailedOrderResponse(failedOrder) : null,
+        order: failedOrder
+          ? await buildDetailedOrderResponse(failedOrder, { includeAccessToken: true })
+          : null,
       });
     }
   } catch (err) {
@@ -1553,7 +1771,7 @@ app.post('/api/orders/:ref/retry-booking', async (req, res, next) => {
 app.post('/api/orders/:ref/sync', async (req, res, next) => {
   try {
     const { rows } = await query('SELECT * FROM orders WHERE ref = $1', [req.params.ref]);
-    if (rows.length === 0 || !timingSafeEqual(rows[0].token, req.get('X-Order-Token'))) {
+    if (rows.length === 0 || !(await isOrderOwnedByCustomer(req, rows[0]))) {
       return fail(res, 404, 'Order not found');
     }
     try {
@@ -1566,7 +1784,7 @@ app.post('/api/orders/:ref/sync', async (req, res, next) => {
       }
       return res
         .status(result.httpStatus)
-        .json(await buildDetailedOrderResponse(result.order));
+        .json(await buildDetailedOrderResponse(result.order, { includeAccessToken: true }));
     } catch (err) {
       return fail(res, err.status || 502, err.message, { details: err.details });
     }
